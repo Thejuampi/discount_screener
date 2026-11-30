@@ -1912,6 +1912,7 @@ fn apply_universe_profile_serial_with(
         let mut status = state.feed_status.lock().unwrap();
         status.running = true;
         status.symbols_loaded = 0;
+        status.initial_quote_pass = None;
         status.profile_name = profile_name.clone();
         status.stale_snapshots = resolved.stale_snapshots;
         let mut err_parts = Vec::new();
@@ -5278,6 +5279,7 @@ fn spawn_feed_workers(
         let gate = gate.clone();
         let initial_pass_completed_generation =
             Arc::clone(&state.initial_pass_completed_generation);
+        let stop_stalled_retries = state.stop_stalled_cold_quote_retries;
 
         thread::Builder::new()
             .name("feed-refresh".into())
@@ -5292,6 +5294,9 @@ fn spawn_feed_workers(
                     feed_log.path().display()
                 ));
                 let mut pending: Vec<String> = symbols.iter().cloned().collect();
+
+                let mut retry_progress = crate::feed_retry::ColdRetryProgress::default();
+                let mut stalled = false;
 
                 for round in 0..=MAX_RETRY_ROUNDS {
                     if !generation_is_current(&feed_gen, generation) {
@@ -5322,6 +5327,7 @@ fn spawn_feed_workers(
 
                     let batch = Arc::new(pending);
                     let cursor = Arc::new(AtomicUsize::new(0));
+                    let backed_off = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let failed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
                     let mut handles = Vec::new();
 
@@ -5329,6 +5335,7 @@ fn spawn_feed_workers(
                         let batch = Arc::clone(&batch);
                         let cursor = Arc::clone(&cursor);
                         let failed = Arc::clone(&failed);
+                        let backed_off = Arc::clone(&backed_off);
                         let client = Arc::clone(&client);
                         let screener = Arc::clone(&screener);
                         let feed_status = Arc::clone(&feed_status);
@@ -5346,6 +5353,7 @@ fn spawn_feed_workers(
                                         break;
                                     }
                                     if client.is_rate_limited() {
+                                        backed_off.store(true, Ordering::Relaxed);
                                         loop {
                                             let j = cursor.fetch_add(1, Ordering::Relaxed);
                                             if j >= batch.len() {
@@ -5370,6 +5378,9 @@ fn spawn_feed_workers(
                                     ) else {
                                         break;
                                     };
+                                    if client.is_rate_limited() {
+                                        backed_off.store(true, Ordering::Relaxed);
+                                    }
                                     if outcome.visible {
                                         if !queue_visible_symbol_for_enrichment(
                                             sym,
@@ -5396,8 +5407,9 @@ fn spawn_feed_workers(
                         );
                     }
 
+                    let mut worker_failed = false;
                     for h in handles {
-                        let _ = h.join();
+                        worker_failed |= h.join().is_err();
                     }
                     if !generation_is_current(&feed_gen, generation) {
                         return;
@@ -5405,22 +5417,53 @@ fn spawn_feed_workers(
                     pending = failed.lock().unwrap().clone();
                     pending.sort_unstable();
                     pending.dedup();
+                    if stop_stalled_retries
+                        && round > 0
+                        && round < MAX_RETRY_ROUNDS
+                        && retry_progress.should_stop(
+                            total,
+                            batch.len(),
+                            pending.len(),
+                            backed_off.load(Ordering::Relaxed) || worker_failed,
+                        )
+                    {
+                        stalled = true;
+                        feed_log.info(&format!(
+                            "cold quote retry stalled at {round}/{MAX_RETRY_ROUNDS}: {} pending; regular refresh stays active",
+                            pending.len()
+                        ));
+                        break;
+                    }
                 }
 
                 if !generation_is_current(&feed_gen, generation) {
                     return;
                 }
 
-                if !pending.is_empty() {
+                use crate::state::InitialQuotePass;
+                let pass = if pending.is_empty() {
+                    feed_log.info("feed initial enrichment complete: no pending symbols");
+                    InitialQuotePass::Complete
+                } else {
                     let pending_refs = pending_as_refs(&pending);
                     feed_log.log_terminal_incomplete(&pending_refs);
-                    if !mutate_current_feed_status(&feed_gen, generation, &feed_status, |s| {
-                        s.last_error = Some(format_terminal_incomplete_status(&pending));
-                    }) {
-                        return;
+                    if stalled {
+                        InitialQuotePass::Stalled {
+                            pending: pending.len(),
+                        }
+                    } else {
+                        InitialQuotePass::RetryLimit {
+                            pending: pending.len(),
+                        }
                     }
-                } else {
-                    feed_log.info("feed initial enrichment complete: no pending symbols");
+                };
+                if !mutate_current_feed_status(&feed_gen, generation, &feed_status, |s| {
+                    s.initial_quote_pass = Some(pass);
+                    if !pending.is_empty() {
+                        s.last_error = Some(format_terminal_incomplete_status(&pending));
+                    }
+                }) {
+                    return;
                 }
 
                 let _ = mark_initial_pass_complete_if_current(
