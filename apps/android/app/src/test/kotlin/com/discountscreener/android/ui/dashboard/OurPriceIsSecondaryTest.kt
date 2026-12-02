@@ -50,7 +50,7 @@ class OurPriceIsSecondaryTest {
         var ui = presentValuationJudgment(judgment(horizonPriceCents = 36_274L))
 
         assertEquals(
-            listOf("FCFF DCF $326 / $363 / $399", "Analyst range $18.5 / $21.0 / $21.5"),
+            listOf("Analyst range $18.5 / $21.0 / $21.5", "FCFF DCF $326 / $362.74 / $399"),
             judgmentReferenceLines(ui),
         )
     }
