@@ -6,6 +6,7 @@ import com.discountscreener.core.engine.ValuationJudgmentReason
 import com.discountscreener.core.engine.ValuationJudgmentStatus
 import com.discountscreener.core.model.AnchorRelation
 import com.discountscreener.core.model.HonestyKnob
+import com.discountscreener.core.model.ImpliedStretch
 import com.discountscreener.core.model.ProjectedValuationJudgment
 import com.discountscreener.core.model.ValuationHonesty
 import java.util.Locale
@@ -40,10 +41,10 @@ data class ValuationJudgmentUi(
     val forecastSourceLine: String,
     val caveatLines: List<String>,
     val honestyModeLabel: String,
+    val modelBaseCents: Long?,
     val honestValueLine: String?,
     val nonHonestValueLine: String?,
     val nonHonestReason: String?,
-    val nonHonestTitle: String?,
     val nonHonestLines: List<String>,
 )
 
@@ -55,6 +56,7 @@ const val HORIZON_PRICE_NOTE: String = "Reference only. Not in the score."
 
 fun presentValuationJudgment(snapshot: ProjectedValuationJudgment): ValuationJudgmentUi {
     var showPrimary = snapshot.primaryCents != null
+    val modelBaseCents = modelBaseCents(snapshot)
     return ValuationJudgmentUi(
         stanceLabel = stanceLabel(snapshot.status),
         relationLabel = relationLabel(snapshot.status, snapshot.relation),
@@ -88,10 +90,10 @@ fun presentValuationJudgment(snapshot: ProjectedValuationJudgment): ValuationJud
         horizonPriceNote = HORIZON_PRICE_NOTE,
         cashLabel = "Cash identity",
         honestyModeLabel = honestyModeLabel(snapshot),
-        honestValueLine = honestValueLine(snapshot),
+        modelBaseCents = modelBaseCents,
+        honestValueLine = modelBaseCents?.let { "Model base ${moneyLine(it)}" },
         nonHonestValueLine = nonHonestValueLine(snapshot),
         nonHonestReason = nonHonestReason(snapshot),
-        nonHonestTitle = nonHonestTitle(snapshot),
         nonHonestLines = nonHonestLines(snapshot),
     )
 }
@@ -120,31 +122,28 @@ private fun honestyModeLabel(snapshot: ProjectedValuationJudgment): String =
         ValuationHonesty.NonHonest -> "Working number is Non-honest."
     }
 
-private fun honestValueLine(snapshot: ProjectedValuationJudgment): String? {
-    var cents = snapshot.streetImplied?.honestBaseCents
-        ?: snapshot.identityBaseCents
-        ?: snapshot.cashIdentityCents
-        ?: return null
-    if (cents <= 0L) return null
-    return "Honest ${moneyLine(cents)}"
-}
+private fun modelBaseCents(snapshot: ProjectedValuationJudgment): Long? =
+    (snapshot.streetImplied?.honestBaseCents ?: snapshot.identityBaseCents ?: snapshot.cashIdentityCents)
+        ?.takeIf { it > 0L }
 
 private fun nonHonestValueLine(snapshot: ProjectedValuationJudgment): String? {
-    var implied = snapshot.streetImplied ?: return null
-    var cents = implied.impliedBaseCents ?: return null
-    if (cents <= 0L) return null
-    return "Non-honest ${moneyLine(cents)}"
+    val implied = snapshot.streetImplied ?: return null
+    if (implied.aligned || implied.winningStretch == ImpliedStretch.Unreachable) return null
+    val from = implied.winningHonestBps ?: return null
+    val to = implied.winningImpliedBps ?: return null
+    if (implied.winningKnob == null || from == to) return null
+    val cents = implied.impliedBaseCents?.takeIf { it > 0L } ?: return null
+    return "Analyst-target scenario ${moneyLine(cents)}"
 }
 
 private fun nonHonestReason(snapshot: ProjectedValuationJudgment): String? {
-    var implied = snapshot.streetImplied ?: return null
-    if (implied.aligned) {
-        return "Honest and Street already sit together. No input was bent."
-    }
-    var knob = implied.winningKnob ?: return "Street is not reachable by bending one input."
-    var fromBps = implied.winningHonestBps ?: return "Street is not reachable by bending one input."
-    var toBps = implied.winningImpliedBps ?: return "Street is not reachable by bending one input."
-    return "This number bends the ${knobLabel(knob)} from ${bpsPercent(fromBps)} to ${bpsPercent(toBps)} so it matches Street."
+    val implied = snapshot.streetImplied ?: return null
+    if (implied.aligned) return "Model and analyst estimates are close. No adjustment applied."
+    if (nonHonestValueLine(snapshot) == null) return "No single-input scenario is shown."
+    val label = knobLabel(requireNotNull(implied.winningKnob))
+    val from = bpsPercent(requireNotNull(implied.winningHonestBps))
+    val to = bpsPercent(requireNotNull(implied.winningImpliedBps))
+    return "Scenario changes the $label from $from to $to."
 }
 
 private fun knobLabel(knob: HonestyKnob): String = when (knob) {
@@ -162,14 +161,29 @@ private fun bpsPercent(bps: Int): String {
 private fun moneyLine(cents: Long): String =
     "$" + String.format(Locale.US, "%.2f", cents / 100.0)
 
-private fun nonHonestTitle(snapshot: ProjectedValuationJudgment): String? {
-    if (snapshot.streetImplied == null) return null
-    return nonHonestValueLine(snapshot) ?: "Non-honest"
-}
-
 private fun nonHonestLines(snapshot: ProjectedValuationJudgment): List<String> {
-    var implied = snapshot.streetImplied ?: return emptyList()
-    return implied.knobs.map { knob -> knob.note }
+    val implied = snapshot.streetImplied ?: return emptyList()
+    if (implied.aligned) return emptyList()
+    return implied.knobs.map { knob ->
+        val label = knobLabel(knob.knob).replaceFirstChar { it.uppercaseChar() }
+        val from = bpsPercent(knob.honestBps)
+        val to = knob.impliedBps
+        if (!knob.reachable || to == null || knob.stretch == ImpliedStretch.Unreachable) {
+            "$label: $from; analyst target out of reach for this input."
+        } else {
+            val delta = to - knob.honestBps
+            val signedDelta = if (delta > 0) "+$delta" else "$delta"
+            val stretch = knob.stretch?.let {
+                when (it) {
+                    ImpliedStretch.Modest -> ", modest"
+                    ImpliedStretch.Stretched -> ", stretched"
+                    ImpliedStretch.Absurd -> ", extreme"
+                    ImpliedStretch.Unreachable -> ""
+                }
+            }.orEmpty()
+            "$label: $from → ${bpsPercent(to)} ($signedDelta bps$stretch)."
+        }
+    }
 }
 
 private fun stanceLabel(status: ValuationJudgmentStatus): String = when (status) {
