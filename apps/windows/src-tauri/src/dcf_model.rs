@@ -1299,6 +1299,9 @@ pub fn compute_with_params(
     source: &str,
     asset_not_equity: bool,
 ) -> Result<DcfAnalysis, String> {
+    if let Some(id) = fundamentals.fixed_royalty_accession.as_ref() {
+        return Err(format!("valuation not eligible: fixed-property royalty units ({id})"));
+    }
     let class = classify_business_for(
         Some(fundamentals.symbol.as_str()),
         fundamentals.sector_name.as_deref(),

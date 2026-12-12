@@ -49,6 +49,17 @@ pub fn edgar_client() -> Client {
 /// Fetch the SEC ticker→CIK mapping. Returns a HashMap<TICKER_UPPERCASE, CIK>.
 /// The CIK is zero-padded to 10 digits when used in URLs.
 pub fn fetch_cik_map(client: &Client) -> Result<HashMap<String, u64>, String> {
+    fetch_sec_identities(client).map(|ids| ids.lookup)
+}
+
+// The ordinary lookup drops conflicting tickers. Keep their issuer identities
+// separately: the surviving rows alone cannot establish a single listing.
+pub(crate) struct SecIdentities {
+    pub lookup: HashMap<String, u64>,
+    pub ambiguous: HashSet<u64>,
+}
+
+pub(crate) fn fetch_sec_identities(client: &Client) -> Result<SecIdentities, String> {
     let url = "https://www.sec.gov/files/company_tickers.json";
     let body: serde_json::Value = client
         .get(url)
@@ -58,15 +69,30 @@ pub fn fetch_cik_map(client: &Client) -> Result<HashMap<String, u64>, String> {
         .json()
         .map_err(|e| format!("CIK map parse: {}", e))?;
 
+    Ok(parse_cik_map(&body))
+}
+
+pub(crate) fn parse_cik_map(body: &serde_json::Value) -> SecIdentities {
+    let mut ambiguous = HashSet::new();
     let mut map = HashMap::new();
+    let mut conflicts = HashSet::new();
     if let Some(obj) = body.as_object() {
         for entry in obj.values() {
             if let Ok(e) = serde_json::from_value::<TickerEntry>(entry.clone()) {
-                map.insert(e.ticker.to_uppercase(), e.cik_str);
+                let key = e.ticker.to_uppercase();
+                if let Some(old) = map.insert(key.clone(), e.cik_str) {
+                    if old != e.cik_str {
+                        ambiguous.extend([old, e.cik_str]);
+                        conflicts.insert(key);
+                    }
+                }
             }
         }
     }
-    Ok(map)
+    for key in conflicts {
+        map.remove(&key);
+    }
+    SecIdentities { lookup: map, ambiguous }
 }
 
 // ── EDGAR companyfacts ────────────────────────────────────────────────────────

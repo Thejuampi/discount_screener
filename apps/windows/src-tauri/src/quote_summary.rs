@@ -346,6 +346,8 @@ pub fn parse_quote_summary(root: &Value, display_symbol: &str) -> FetchResult {
         .map(str::to_string);
 
     let fundamentals = Some(FundamentalSnapshot {
+        fixed_royalty_accession: None,
+        valuation_issuer_cik: None,
         symbol: display_symbol.to_string(),
         sector_key: asset_profile
             .and_then(|a| a.get("sectorKey"))
