@@ -2485,8 +2485,16 @@ fn fcff_driver_wacc(
     if market_params.provisional {
         reasons.push("market_params=provisional".into());
     }
-    if rates_unreliable {
+    // Missing bridge cash weakens the point without changing the rate stress bands.
+    let assumed_cash = resolved.inputs.total_cash == WaccFieldSource::AssumedZero;
+    if assumed_cash {
+        reasons.push("cash=assumed_zero".into());
+    }
+    let point_estimate_unreliable = rates_unreliable || assumed_cash;
+    if point_estimate_unreliable {
         reasons.push("point_estimate=unreliable".into());
+    }
+    if rates_unreliable {
         reasons.push(format!(
             "wacc_stress=asymmetric_provisional_bear+{bear_band}_bull=base_no_further_cheapening"
         ));
@@ -2547,7 +2555,7 @@ fn fcff_driver_wacc(
             debt_weight_bps: Some(resolved.debt_weight_bps),
             fcf_years,
             fcf_annual_dollars,
-            point_estimate_unreliable: rates_unreliable,
+            point_estimate_unreliable,
             scenario_stress: "growth_margin_and_discount_rate".into(),
             capex_imputed_years,
             wacc_bear_bps: Some(bear_wacc),
@@ -3539,6 +3547,36 @@ mod tests {
                 .with_rate_resolution_inputs(Some(100_000_000.0), Some(2_100), None, None)
         })
         .collect()
+    }
+
+    #[test]
+    fn missing_cash_softens_only_the_fcff_point_without_repricing_zero() {
+        let mut company = operating_fund();
+        company.total_debt_dollars = Some(0);
+        company.shares_outstanding = Some(10_000);
+        let history = growing_history();
+        let mut params = MarketParams::default_usd();
+        params.provisional = false;
+        let price = |cash| {
+            let mut fund = company.clone();
+            fund.total_cash_dollars = cash;
+            compute_with_params(&fund, &history, None, &params, "synthetic", false).unwrap()
+        };
+        let zero = price(Some(0));
+        let funded = price(Some(10_000));
+        let missing = price(None);
+        assert_eq!(zero.wacc_inputs.total_cash, WaccFieldSource::Reported);
+        assert_eq!(funded.wacc_inputs.total_cash, WaccFieldSource::Reported);
+        assert_eq!(missing.wacc_inputs.total_cash, WaccFieldSource::AssumedZero);
+        assert!(!zero.diagnostics.point_estimate_unreliable);
+        assert!(!funded.diagnostics.point_estimate_unreliable);
+        assert_eq!(funded.base_intrinsic_value_cents, zero.base_intrinsic_value_cents + 100);
+        assert_eq!(missing.wacc_bps, zero.wacc_bps);
+        assert_eq!(missing.base_intrinsic_value_cents, zero.base_intrinsic_value_cents);
+        assert_eq!(missing.bear_intrinsic_value_cents, zero.bear_intrinsic_value_cents);
+        assert_eq!(missing.bull_intrinsic_value_cents, zero.bull_intrinsic_value_cents);
+        assert!(missing.diagnostics.point_estimate_unreliable);
+        assert!(missing.reason_codes.iter().any(|r| r == "cash=assumed_zero"));
     }
 
     /// A history whose revenue genuinely grows, so that zeroing growth is
