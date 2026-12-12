@@ -41,6 +41,9 @@ pub struct SnapshotRow {
     hourly: Option<crate::engine::ChartSummary>,
     daily_candles: Vec<crate::engine::HistoricalCandle>,
     dcf_analysis: Option<crate::dcf_model::DcfAnalysis>,
+    // Older snapshots lack proof that a selected FCFF was solid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fcff_quality: Option<crate::operating_valuation::ModelQuality>,
     crypto_setup: Option<(i32, String)>,
     /// Android preferred chart: Yahoo `1y`/`1wk` summary (Android `ChartRange.Year`).
     #[serde(default)]
@@ -300,6 +303,7 @@ impl OpportunitySnapshot {
                 hourly: i.hourly,
                 daily_candles: i.daily_candles,
                 dcf_analysis: i.dcf_analysis,
+                fcff_quality: i.fcff_quality,
                 crypto_setup: i.crypto_setup.map(|(s, l)| (s, l.to_string())),
                 year: year.get(&i.row.symbol).cloned(),
                 business_class: classes.get(&i.row.symbol).copied(),
@@ -358,6 +362,7 @@ impl OpportunitySnapshot {
                     hourly: r.hourly,
                     daily_candles: r.daily_candles,
                     dcf_analysis: r.dcf_analysis,
+                    fcff_quality: r.fcff_quality,
                     // The label is a pure function of the score (`crypto_cycle::score_to_label`),
                     // so it is re-derived instead of interning the stored string.
                     crypto_setup: r

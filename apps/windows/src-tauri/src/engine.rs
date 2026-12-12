@@ -1693,7 +1693,11 @@ pub fn score_technicals_v3(
     (composite, signals, breakdown)
 }
 
-pub fn score_forecast_v2(row: &CandidateRow) -> (Option<i32>, Vec<String>) {
+pub fn score_forecast_v2(
+    row: &CandidateRow,
+    selected_dcf: Option<&crate::dcf_model::DcfAnalysis>,
+    fcff_quality: Option<crate::operating_valuation::ModelQuality>,
+) -> (Option<i32>, Vec<String>) {
     let mut acc = EvidenceAccumulator::new(V2_FORECAST_FULL_WEIGHT);
     let mut reliable_evidence_weight = 0.0f64;
     let mut has_valuation_anchor = false;
@@ -1822,7 +1826,16 @@ pub fn score_forecast_v2(row: &CandidateRow) -> (Option<i32>, Vec<String>) {
 
     // DCF confirmation signal: independent valuation from SEC EDGAR filings
     // Weight: 15 pts. Positive if DCF > market price, scaled by upside magnitude.
-    if let Some(dcf) = row.dcf_value_cents {
+    // V2 treats every DCF contribution as a reliable anchor. A provisional
+    // FCFF stays visible but cannot supply either weight or an anchor.
+    let trusted_dcf = match selected_dcf.map(|analysis| analysis.model) {
+        Some(crate::dcf_model::ValuationModel::FcffWacc) => {
+            fcff_quality == Some(crate::operating_valuation::ModelQuality::Solid)
+        }
+        Some(crate::dcf_model::ValuationModel::ResidualIncomeEquity) => true,
+        _ => false,
+    };
+    if let Some(dcf) = row.dcf_value_cents.filter(|_| trusted_dcf) {
         if dcf > 0 {
             let dcf_upside_bps =
                 ((dcf - row.market_price_cents) as f64 / dcf as f64 * 10_000.0) as f64;
@@ -2390,6 +2403,12 @@ impl ScreenerState {
             })
     }
 
+    pub fn fcff_quality(&self, symbol: &str) -> Option<crate::operating_valuation::ModelQuality> {
+        self.operating_valuations
+            .get(symbol)
+            .map(|envelope| envelope.decision.fcff_candidate.quality)
+    }
+
     /// DCF analysis is a scoring/index input only when it is the selected
     /// operating model (or the financial-services primary). Disputed and
     /// forward-selected FCFF candidates remain diagnostic evidence only.
@@ -2938,6 +2957,76 @@ mod valuation_routing_tests {
         );
         assert_eq!(state.candidate_rows()[0].dcf_value_cents, None);
         assert!(state.selected_dcf_analysis("AMZN").is_none());
+    }
+
+    #[test]
+    fn v2_only_counts_solid_fcff_as_forecast_evidence() {
+        let mut state = ScreenerState::new();
+        state.scoring_model = "aggressive_v2".into();
+        let fund = FundamentalSnapshot {
+            symbol: "TEST".into(),
+            sector_name: Some("Technology".into()),
+            industry_name: Some("Software".into()),
+            ..operating_fund()
+        };
+        let symbol = &fund.symbol;
+        state.fundamentals.insert(symbol.clone(), fund.clone());
+        state.ingest_snapshot(MarketSnapshot {
+            symbol: symbol.clone(),
+            company_name: None,
+            profitable: true,
+            market_price_cents: 20_000,
+            intrinsic_value_cents: 0,
+            previous_close_cents: 20_000,
+            next_earnings_epoch: None,
+        });
+        // Ten points of insider evidence plus 15 from a reliable DCF reach the threshold.
+        state.insider_data.insert(
+            symbol.clone(),
+            InsiderData {
+                net_shares_90d: 2,
+                buy_count: 2,
+                sell_count: 0,
+            },
+        );
+        let state = std::sync::Mutex::new(state);
+        let project = || {
+            crate::commands::build_opportunity_rows(&state, false, None)
+                .pop()
+                .unwrap()
+        };
+        let absent = project();
+        assert_eq!(absent.forecast_score, None);
+        for (base, provisional, trusted) in [
+            (25_000, false, true),
+            (25_000, true, false),
+            (80_000, false, false),
+        ] {
+            let mut fcff = current_operating_fcff(base);
+            fcff.diagnostics.point_estimate_unreliable = provisional;
+            let envelope = route_runtime_valuation(RuntimeValuationInput {
+                business_class: BusinessClass::OperatingNonFinancial,
+                fundamentals: &fund,
+                fcff_analysis: Some(&fcff),
+                fcff_failure: None,
+                forward_evidence: Err(ForwardSourceFailure::Transport),
+                market_params: &crate::dcf_model::MarketParams::default_usd(),
+                as_of_epoch_day: 20_665,
+                market_price_cents: Some(20_000),
+            });
+            state
+                .lock()
+                .unwrap()
+                .ingest_operating_valuation(symbol.clone(), Some(fcff), envelope);
+            assert!(state.lock().unwrap().has_current_operating_valuation(symbol));
+            let row = project();
+            assert_eq!(row.dcf_value_cents, Some(base));
+            assert_eq!(row.forecast_score.is_some(), trusted);
+            if !trusted {
+                assert_eq!(row.forecast_signals, absent.forecast_signals);
+                assert_eq!(row.composite_score, absent.composite_score);
+            }
+        }
     }
 
     #[test]
