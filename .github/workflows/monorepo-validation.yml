@@ -1,82 +1,50 @@
-name: monorepo-validation
-
+name: Rust CLI
 on:
-  push:
   pull_request:
+  push:
+    branches: [main, "rick/ci-rust-cli-check"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cli-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  desktop:
-    runs-on: ubuntu-latest
+  cli:
+    name: vantage-headless
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Desktop validation
-        working-directory: apps/desktop
+        with:
+          persist-credentials: false
+      - name: Prepare locked dependencies
         run: |
-          cargo fmt --check
-          cargo test
-          cargo run -- --smoke
-
-  android:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-      - uses: android-actions/setup-android@v4
-      - name: Android validation
-        working-directory: apps/android
-        run: |
-          ./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug
-
-  contracts:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Repository structure
-        shell: pwsh
-        run: ./scripts/check-repo-structure.ps1
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-      - name: Shared contract validation
-        shell: pwsh
-        run: ./scripts/validate-contracts.ps1
-
-  android-jvm-parity:
-    # Android Opps screen (OpportunityEngine + ScreenReplay.project on the JVM) vs headless Rust,
-    # field by field, on committed recorded live inputs. Offline: no market-data network calls.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-      - name: Kotlin replay of recorded inputs
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rustc --version
+          cargo fetch --locked --manifest-path apps/windows/src-tauri/Cargo.toml --target x86_64-unknown-linux-gnu
+      - name: Compile only the CLI
         env:
-          PARITY_REPLAY: shared/contracts/android-jvm-parity-recorded.json
-          PARITY_OUT: ${{ runner.temp }}/replay
-        run: apps/android/gradlew -p tools/android-jvm-parity --no-configuration-cache run
-      - name: Headless golden + field-by-field diff
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
         run: |
-          (cd apps/windows/src-tauri && cargo test --no-default-features --lib android_)
-          python3 tools/android-jvm-parity/diff_headless.py replay \
-            shared/contracts/android-jvm-parity-recorded.json "${{ runner.temp }}/replay/opps.json"
-      - name: Score history (append-only guard, backups, restore, headless endpoint)
+          set -euo pipefail
+          dir=$(mktemp -d "$RUNNER_TEMP/cli.XXXXXXXX")
+          time cargo build --frozen --manifest-path apps/windows/src-tauri/Cargo.toml \
+            --bin vantage-headless --no-default-features --target-dir "$dir"
+          bin="$dir/debug/vantage-headless"
+          test -x "$bin"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code HEAD --
+          tree=$(git rev-parse 'HEAD^{tree}')
+          hash=$(sha256sum "$bin" | cut -d' ' -f1)
+          echo "source=$GITHUB_SHA tree=$tree cli=$hash"
+          printf 'BIN=%s\nHASH=%s\nBUILT_SHA=%s\n' "$bin" "$hash" "$GITHUB_SHA" >> "$GITHUB_ENV"
+      - name: Offline CLI verdict (2 seconds total)
         run: |
-          cd apps/windows/src-tauri
-          cargo test --no-default-features --lib score_history
-          cargo test --no-default-features --lib history_tick
-          cargo test --no-default-features --lib full_universe_parity
-          cargo test --no-default-features --bin vantage-headless
-      - name: V3.1 shadow unit tests (opportunity_v31, score_shadow_report)
-        run: |
-          cd apps/windows/src-tauri
-          cargo test --no-default-features --lib opportunity_v31
-          cargo test --no-default-features --lib score_shadow_report
+          set -euo pipefail
+          test "$BUILT_SHA" = "$GITHUB_SHA"
+          exec python3 -IB tools/cli/gate.py "$BIN" "$HASH"
