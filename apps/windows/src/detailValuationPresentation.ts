@@ -275,6 +275,9 @@ export function analystMethodIsIntrinsicSelection(
 export function valuationUnavailableI18nKey(reason: string | null | undefined): string {
   if (!reason) return "detail.dcfUnavailableHint";
   const r = reason.toLowerCase();
+  if (r === "sec identity pending") return "detail.dcfIdentityPending";
+  if (r === "fresh issuer inputs pending") return "detail.dcfIssuerInputsPending";
+  if (r.startsWith("fixed-property royalty units")) return "detail.dcfUnavailableRoyaltyScope";
   if (r.includes("unclassified")) return "detail.dcfUnavailableUnclassified";
   if (r.includes("not eligible") || r.includes("etf") || r.includes("reit")) {
     return "detail.dcfUnavailableNotEligible";

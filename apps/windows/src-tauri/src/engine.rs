@@ -111,6 +111,12 @@ pub struct ExternalValuationSignal {
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct FundamentalSnapshot {
+    // Trusted, point-in-time scope review supplied separately from provider labels.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub fixed_royalty_accession: Option<String>,
+    // Set at ingestion only for a positively reassigned reviewed listing.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub valuation_issuer_cik: Option<u64>,
     pub symbol: String,
     pub sector_key: Option<String>,
     pub sector_name: Option<String>,
@@ -2050,6 +2056,7 @@ pub fn decision_state(
 
 #[derive(Default)]
 pub struct ScreenerState {
+    royalty_scopes: HashMap<String, ListingIdentity>,
     pub snapshots: HashMap<String, MarketSnapshot>,
     pub signals: HashMap<String, ExternalValuationSignal>,
     pub fundamentals: HashMap<String, FundamentalSnapshot>,
@@ -2091,6 +2098,8 @@ impl ScreenerState {
         let min_gap_bps = self.min_gap_bps;
         let signal_max_age_seconds = self.signal_max_age_seconds;
         *self = Self {
+            // Same lifetime as AppState.edgar_cik_map, replaced on every new SEC map.
+            royalty_scopes: std::mem::take(&mut self.royalty_scopes),
             scoring_model,
             min_gap_bps,
             signal_max_age_seconds,
@@ -2197,11 +2206,27 @@ impl ScreenerState {
     }
 
     pub fn ingest_fundamentals(&mut self, mut fund: FundamentalSnapshot) {
+        // Provider input or a stale fundamental refresh cannot assert an accession.
+        let linked = match self.listing_identity(&fund.symbol) {
+            Some(ListingIdentity::Reassigned(cik)) => {
+                if fund.fixed_royalty_accession.is_some()
+                    || fund.valuation_issuer_cik.is_some_and(|old| old != cik)
+                {
+                    return; // stale internal refresh from a different issuer
+                }
+                Some(cik)
+            }
+            _ => None,
+        };
+        fund.valuation_issuer_cik = linked;
+        fund.fixed_royalty_accession = self.royalty_scope(&fund.symbol).map(str::to_owned);
         let previous_fingerprint = self
             .fundamentals
             .get(&fund.symbol)
             .map(crate::operating_valuation_runtime::fundamentals_fingerprint);
-        if let Some(previous) = self.fundamentals.get(&fund.symbol) {
+        if let Some(previous) = self.fundamentals.get(&fund.symbol)
+            .filter(|old| old.valuation_issuer_cik == linked)
+        {
             macro_rules! preserve {
                 ($($field:ident),+ $(,)?) => {$ (
                     if fund.$field.is_none() {
@@ -2294,9 +2319,9 @@ impl ScreenerState {
                     fund.industry_name.as_deref(),
                     fund.sector_key.as_deref(),
                     fund.industry_key.as_deref(),
-                    false,
+                    fund.fixed_royalty_accession.is_some(),
                 );
-                if class == crate::dcf_model::BusinessClass::FinancialServices {
+                if class == crate::dcf_model::BusinessClass::FinancialServices || fund.fixed_royalty_accession.is_some() {
                     return;
                 }
             }
@@ -2315,6 +2340,13 @@ impl ScreenerState {
         fcff_analysis: Option<crate::dcf_model::DcfAnalysis>,
         envelope: crate::operating_valuation_runtime::OperatingValuationEnvelope,
     ) {
+        if self.royalty_scope(&symbol).is_some()
+            || (self.identity_pending(&symbol)
+                && envelope.decision.selected_model != Some(crate::operating_valuation::OperatingModel::FcffWacc))
+        {
+            self.clear_dcf(&symbol);
+            return;
+        }
         if let Some(analysis) = fcff_analysis {
             self.ingest_dcf_analysis(symbol.clone(), analysis);
         }
@@ -2394,6 +2426,7 @@ impl ScreenerState {
     /// operating model (or the financial-services primary). Disputed and
     /// forward-selected FCFF candidates remain diagnostic evidence only.
     pub fn selected_dcf_analysis(&self, symbol: &str) -> Option<&crate::dcf_model::DcfAnalysis> {
+        if self.identity_pending(symbol) { return None; }
         let analysis = self.dcf_analyses.get(symbol)?;
         if let Some(envelope) = self.operating_valuations.get(symbol) {
             return (envelope.decision.status == crate::operating_valuation::RouteStatus::Selected
@@ -2416,8 +2449,34 @@ impl ScreenerState {
         self.valuation_errors.insert(symbol, reason);
     }
 
+    pub(crate) fn royalty_scope(&self, symbol: &str) -> Option<&'static str> {
+        match self.listing_identity(symbol) {
+            Some(ListingIdentity::Verified(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn listing_identity(&self, symbol: &str) -> Option<ListingIdentity> {
+        self.royalty_scopes.get(symbol).copied()
+    }
+
+    pub(crate) fn identity_pending(&self, symbol: &str) -> bool {
+        self.listing_identity(symbol).is_some_and(|id| {
+            id.pending(self.fundamentals.get(symbol).and_then(|f| f.valuation_issuer_cik))
+        })
+    }
+
     /// Prefer classification refusal over last compute error over nothing.
     pub fn valuation_unavailable_reason(&self, symbol: &str) -> Option<String> {
+        if self.identity_pending(symbol) {
+            return Some(match self.listing_identity(symbol) {
+                Some(ListingIdentity::Reassigned(_)) => "Fresh issuer inputs pending",
+                _ => "SEC identity pending",
+            }.into());
+        }
+        if let Some(id) = self.royalty_scope(symbol) {
+            return Some(format!("Fixed-property royalty units outside operating valuation scope ({id})"));
+        }
         if let Some(envelope) = self.operating_valuations.get(symbol) {
             return match envelope.decision.status {
                 crate::operating_valuation::RouteStatus::Selected
@@ -2441,7 +2500,7 @@ impl ScreenerState {
                 fund.industry_name.as_deref(),
                 fund.sector_key.as_deref(),
                 fund.industry_key.as_deref(),
-                false,
+                fund.fixed_royalty_accession.is_some(),
             );
             if let Some(r) = crate::dcf_model::classification_unavailable_reason(class) {
                 return Some(r.to_string());
@@ -2457,6 +2516,10 @@ impl ScreenerState {
     /// `rank_input_generation`. Headless does not call it; GUI detail paths that
     /// need a ranked recount go through the gated enrichment helpers instead.
     pub fn ensure_model_routed_valuation(&mut self, symbol: &str) {
+        if self.identity_pending(symbol) {
+            self.clear_dcf(symbol);
+            return;
+        }
         let Some(fund) = self.fundamentals.get(symbol).cloned() else {
             return;
         };
@@ -2478,7 +2541,7 @@ impl ScreenerState {
             fund.industry_name.as_deref(),
             fund.sector_key.as_deref(),
             fund.industry_key.as_deref(),
-            false,
+            fund.fixed_royalty_accession.is_some(),
         );
         // Refuse to keep any cached intrinsic when class is closed-world fail.
         if matches!(
@@ -2586,7 +2649,9 @@ impl ScreenerState {
                         .and_then(|f| f.enterprise_to_ebitda_hundredths),
                     beta_millis: fund.and_then(|f| f.beta_millis),
                     shares_outstanding: fund.and_then(|f| f.shares_outstanding),
-                    dcf_value_cents: if self.operating_valuations.get(&snap.symbol).is_some_and(
+                    dcf_value_cents: if self.identity_pending(&snap.symbol) {
+                        None
+                    } else if self.operating_valuations.get(&snap.symbol).is_some_and(
                         |envelope| {
                             envelope.decision.status
                                 == crate::operating_valuation::RouteStatus::Selected
@@ -2644,6 +2709,7 @@ impl ScreenerState {
             .cloned()
             .unwrap_or_else(|| FundamentalSnapshot {
                 symbol: symbol.to_string(),
+                fixed_royalty_accession: self.royalty_scope(symbol).map(str::to_owned),
                 ..Default::default()
             });
 
@@ -2686,10 +2752,13 @@ impl ScreenerState {
             },
             dcf_value_cents: self.dcf_values.get(symbol).copied(),
             dcf_analysis: self.dcf_analyses.get(symbol).cloned(),
-            valuation_status: self
-                .operating_valuations
-                .get(symbol)
-                .map(|value| value.decision.status),
+            valuation_status: if self.identity_pending(symbol) {
+                Some(crate::operating_valuation::RouteStatus::Unavailable)
+            } else if self.royalty_scope(symbol).is_some() {
+                Some(crate::operating_valuation::RouteStatus::NotEligible)
+            } else {
+                self.operating_valuations.get(symbol).map(|value| value.decision.status)
+            },
             selected_valuation_value_cents: self.selected_valuation_values.get(symbol).copied(),
             selected_valuation_model: self
                 .operating_valuations
@@ -2938,6 +3007,412 @@ mod valuation_routing_tests {
         );
         assert_eq!(state.candidate_rows()[0].dcf_value_cents, None);
         assert!(state.selected_dcf_analysis("AMZN").is_none());
+    }
+
+    // Synthetic numerical sentinel based on the existing engine test fixture.
+    // Only the label and reviewed scope belong to SBR.
+    fn seed_royalty_cache(s: &mut ScreenerState) {
+        let fund = FundamentalSnapshot {
+            symbol: "SBR".into(),
+            sector_name: Some("Energy".into()),
+            industry_name: Some("Oil & Gas Midstream".into()),
+            sector_key: None,
+            industry_key: None,
+            ..operating_fund()
+        };
+        s.ingest_snapshot(MarketSnapshot {
+            symbol: "SBR".into(), company_name: Some("Sabine Royalty Trust".into()),
+            profitable: false, market_price_cents: 0, intrinsic_value_cents: 0,
+            previous_close_cents: 0, next_earnings_epoch: None,
+        });
+        s.ingest_fundamentals(fund.clone());
+        let fcff = current_operating_fcff(1_800);
+        let envelope = route_runtime_valuation(RuntimeValuationInput {
+            business_class: BusinessClass::OperatingNonFinancial,
+            fundamentals: &fund,
+            fcff_analysis: Some(&fcff),
+            fcff_failure: None,
+            forward_evidence: Err(ForwardSourceFailure::Transport),
+            market_params: &crate::dcf_model::MarketParams::default_usd(),
+            as_of_epoch_day: 20_665,
+            market_price_cents: None,
+        });
+        s.ingest_operating_valuation("SBR".into(), Some(fcff), envelope);
+        assert!(s.has_current_operating_valuation("SBR"));
+        assert_eq!(s.detail("SBR").unwrap().selected_valuation_value_cents, Some(1_800));
+    }
+
+    #[test]
+    fn royalty_scope_late_evidence_invalidates_all_selected_and_cached_values() {
+        let mut s = ScreenerState::new();
+        seed_royalty_cache(&mut s);
+        let stale = s.fundamentals["SBR"].clone();
+        let ids = HashMap::from([("SBR".to_string(), 710752)]);
+        s.replace_royalty_scopes(&ids, 1_740_690_782);
+        // Check immediately, before any display refresh could clear it for us.
+        let d = s.detail("SBR").unwrap();
+        assert!(d.dcf_analysis.is_none() && d.dcf_value_cents.is_none());
+        assert!(d.selected_valuation_value_cents.is_none());
+        assert!(d.selected_valuation_model.is_none() && d.operating_valuation.is_none());
+        assert!(!s.dcf_values.contains_key("SBR"));
+        assert!(!s.dcf_analyses.contains_key("SBR"));
+        assert!(s.candidate_rows()[0].dcf_value_cents.is_none());
+        s.ingest_fundamentals(stale);
+        let d = s.detail("SBR").unwrap();
+        assert!(d.valuation_unavailable_reason.unwrap().contains("0000950170-25-029052"));
+        assert!(d.selected_valuation_value_cents.is_none());
+        s.replace_royalty_scopes(&HashMap::from([("SBR".into(), 99)]), 1_740_690_783);
+        let d = s.detail("SBR").unwrap();
+        assert!(d.fundamentals.fixed_royalty_accession.is_none());
+        assert!(d.operating_valuation.is_none() && d.dcf_value_cents.is_none());
+    }
+
+    #[test]
+    fn royalty_scope_persisted_fallback_scrubs_only_the_reviewed_row() {
+        use crate::headless::{HeadlessEngine, EngineConfig, OpportunitySnapshot,
+                              ScoringModel, SNAPSHOT_FILE};
+        let mut seeded = ScreenerState::new();
+        seed_royalty_cache(&mut seeded);
+        let snap = OpportunitySnapshot::capture(&std::sync::Mutex::new(seeded), "fixture");
+        let mut json = serde_json::to_value(snap).unwrap();
+        let mut other = json["rows"][0].clone();
+        other["row"]["symbol"] = serde_json::json!("OTHER");
+        other["row"]["company_name"] = serde_json::json!("Operating control");
+        json["rows"].as_array_mut().unwrap().push(other.clone());
+        let dir = std::env::temp_dir().join(format!(
+            "royalties-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(SNAPSHOT_FILE);
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let engine = HeadlessEngine::start(EngineConfig {
+            data_dir:dir.clone(), profile:"fixture".into(), market_context:false,
+            fetch_year_charts:false, android_universe:false, history_interval_secs:0,
+            history_backup_dir:None, no_feed:true,
+        }).unwrap();
+        let (prior, source) = engine.current_snapshot();
+        assert_eq!(source, "persisted");
+        assert_eq!(serde_json::to_value(&*prior).unwrap()["rows"][0]["row"]["dcf_value_cents"], 1800);
+        engine.state.screener.lock().unwrap().replace_royalty_scopes(
+            &HashMap::from([("SBR".into(), 710752)]), 1_740_690_782
+        );
+        let (rows, source) = engine.ranking(ScoringModel::AggressiveV3);
+        assert_eq!(source, "persisted");
+        let r = rows.iter().find(|v| v.row.symbol == "SBR").unwrap();
+        assert_eq!(r.dcf_value_cents, None, "stale persisted FCFF in CLI ranking");
+        assert_eq!(r.row.dcf_value_cents, None);
+        let (after, _) = engine.current_snapshot();
+        let result = serde_json::to_value(&*after).unwrap();
+        let unit = &result["rows"][0];
+        assert_eq!(unit["business_class"], "not_eligible");
+        assert_eq!(unit["fixed_royalty_accession"], "0000950170-25-029052");
+        assert!(unit["dcf_analysis"].is_null());
+        assert!(unit["row"]["dcf_value_cents"].is_null());
+        assert_eq!(result["rows"][1], other);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap(), json);
+        drop(engine);
+        std::fs::remove_file(path).unwrap();
+        for file in ["history.sqlite", "history.sqlite-wal", "history.sqlite-shm"] {
+            let _ = std::fs::remove_file(dir.join(file));
+        }
+        let _ = std::fs::remove_dir(dir);
+    }
+
+
+    #[cfg(not(feature = "gui"))]
+    fn offline_detail(app: &crate::state::AppState, sym: &str) -> SymbolDetail {
+        let generation = app
+            .feed_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        app.valuation_inflight
+            .lock()
+            .unwrap()
+            .insert((generation, sym.to_owned()));
+        crate::commands::get_symbol_detail(sym.into(), crate::tauri_compat::State::from_ref(app))
+            .unwrap()
+    }
+
+    #[cfg(not(feature = "gui"))]
+    #[test]
+    fn royalty_pending_memory_quarantines_only_the_model() {
+        let app = crate::state::AppState::new(":memory:".into());
+        {
+            let mut s = app.screener.lock().unwrap();
+            seed_royalty_cache(&mut s);
+            s.snapshots.get_mut("SBR").unwrap().market_price_cents = 1200;
+            s.ingest_daily_candles(
+                "SBR".into(),
+                vec![HistoricalCandle {
+                    epoch_seconds: 123,
+                    open_cents: 1200,
+                    high_cents: 1250,
+                    low_cents: 1190,
+                    close_cents: 1230,
+                    volume: 500,
+                }],
+            );
+            s.ingest_signal(ExternalValuationSignal {
+                symbol: "SBR".into(),
+                fair_value_cents: 2000,
+                age_seconds: 1,
+                low_fair_value_cents: None,
+                high_fair_value_cents: None,
+                analyst_opinion_count: Some(8),
+                recommendation_mean_hundredths: None,
+                strong_buy_count: None,
+                buy_count: None,
+                hold_count: None,
+                strong_sell_count: None,
+                sell_count: None,
+                weighted_fair_value_cents: None,
+                weighted_analyst_count: None,
+            });
+        }
+        let pending = offline_detail(&app, "SBR");
+        assert!(
+            pending.selected_valuation_value_cents.is_none(),
+            "cached value escaped Detail before identity"
+        );
+        assert!(pending.selected_valuation_model.is_none() && pending.operating_valuation.is_none());
+        assert!(pending.dcf_analysis.is_none() && pending.dcf_value_cents.is_none());
+        assert_eq!(pending.valuation_status, Some(RouteStatus::Unavailable));
+        assert_eq!(
+            pending.valuation_unavailable_reason.as_deref(),
+            Some("SEC identity pending")
+        );
+        assert_eq!(pending.market_price_cents, 1200);
+        assert_eq!(pending.intrinsic_value_cents, 2000); // external analyst reference
+        assert_eq!(pending.analyst_opinion_count, Some(8));
+        assert_eq!(
+            app.screener.lock().unwrap().daily_candles["SBR"][0].close_cents,
+            1230
+        );
+        app.screener
+            .lock()
+            .unwrap()
+            .replace_royalty_scopes(&HashMap::from([("SBR".into(), 710752)]), 1_740_690_782);
+        let verified = offline_detail(&app, "SBR");
+        assert_eq!(verified.valuation_status, Some(RouteStatus::NotEligible));
+        assert_eq!(verified.intrinsic_value_cents, 2000);
+    }
+
+    #[test]
+    fn royalty_pending_frozen_cutoff_and_restart() {
+        use crate::headless::{
+            evaluate_android_v3, rank_snapshot, EngineConfig, HeadlessEngine, OpportunitySnapshot,
+            ScoringModel, SNAPSHOT_FILE,
+        };
+        let mut s = ScreenerState::new();
+        seed_royalty_cache(&mut s);
+        let mut snapshot = OpportunitySnapshot::capture(&std::sync::Mutex::new(s), "fixture");
+        let rank = |snap: &OpportunitySnapshot| {
+            rank_snapshot(snap, ScoringModel::AggressiveV3, None)[0].dcf_value_cents
+        };
+        snapshot.captured_at_epoch = 1_740_690_781;
+        assert_eq!(rank(&snapshot), Some(1800), "before the reviewed source");
+        snapshot.captured_at_epoch += 1;
+        assert_eq!(
+            rank(&snapshot),
+            None,
+            "native frozen replay from acceptance"
+        );
+        let mut stripped = serde_json::to_value(&snapshot).unwrap();
+        stripped["rows"][0]["row"]["dcf_value_cents"] = serde_json::Value::Null;
+        stripped["rows"][0]["dcf_analysis"] = serde_json::Value::Null;
+        stripped["rows"][0]["android_dcf"] = serde_json::Value::Null;
+        stripped["captured_at_epoch"] = serde_json::json!(1_740_690_781);
+        let clean: OpportunitySnapshot = serde_json::from_value(stripped).unwrap();
+        let android =
+            |s: &OpportunitySnapshot| evaluate_android_v3(s, None).pop().unwrap().row.unwrap();
+        assert_eq!(android(&snapshot), android(&clean));
+
+        let dir = std::env::temp_dir().join(format!(
+            "pending-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(SNAPSHOT_FILE);
+        snapshot.save(&path).unwrap();
+        let old = std::fs::read(&path).unwrap();
+        let engine = HeadlessEngine::start(EngineConfig {
+            data_dir: dir.clone(),
+            profile: "fixture".into(),
+            market_context: false,
+            fetch_year_charts: false,
+            android_universe: false,
+            history_interval_secs: 0,
+            history_backup_dir: None,
+            no_feed: true,
+        })
+        .unwrap();
+        let check = || {
+            let (rows, source) = engine.ranking(ScoringModel::AggressiveV3);
+            assert_eq!(source, "persisted");
+            assert!(rows[0].dcf_value_cents.is_none() && rows[0].row.dcf_value_cents.is_none());
+        };
+        check();
+        for cik in [710752, 99, 99, 710752] {
+            engine
+                .state
+                .screener
+                .lock()
+                .unwrap()
+                .replace_royalty_scopes(&HashMap::from([("SBR".into(), cik)]), 1_740_690_782);
+            check();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        drop(engine);
+        std::fs::remove_file(path).unwrap();
+        for file in ["history.sqlite", "history.sqlite-wal", "history.sqlite-shm"] {
+            let _ = std::fs::remove_file(dir.join(file));
+        }
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    #[cfg(not(feature = "gui"))]
+    #[test]
+    fn royalty_pending_blocks_selected_forward_with_missing_sec_but_not_other_energy() {
+        for symbol in ["SBR", "SJT", "PIPECO", "DVN"] {
+            let app = crate::state::AppState::new(":memory:".into());
+            let f = FundamentalSnapshot {
+                symbol: symbol.into(),
+                sector_name: Some("Energy".into()),
+                industry_name: Some(
+                    if symbol == "DVN" {
+                        "Oil & Gas E&P"
+                    } else {
+                        "Oil & Gas Midstream"
+                    }
+                    .into(),
+                ),
+                sector_key: None,
+                industry_key: None,
+                ..operating_fund()
+            };
+            let day = chrono::Utc::now().timestamp() / 86400;
+            let evidence = ForwardForecastEvidence {
+                observed_epoch_day: day,
+                forecast_period_end_epoch_day: day + 518,
+                source_fingerprint: format!("yahoo-earnings-trend/1|symbol={symbol}|hash=synthetic"),
+                ..forward()
+            };
+            let env = route_runtime_valuation(RuntimeValuationInput {
+                business_class: crate::headless::android_class(symbol, &f),
+                fundamentals: &f,
+                fcff_analysis: None,
+                fcff_failure: Some("sec_cik:unavailable"),
+                forward_evidence: Ok(evidence),
+                market_params: &crate::dcf_model::MarketParams::default_usd(),
+                as_of_epoch_day: day,
+                market_price_cents: None,
+            });
+            let model = Some(OperatingModel::ForwardEarningsPower);
+            assert_eq!(env.decision.selected_model, model);
+            let amount = env
+                .decision
+                .selected_value_cents
+                .expect("positive synthetic control");
+            {
+                let mut s = app.screener.lock().unwrap();
+                s.ingest_snapshot(MarketSnapshot {
+                    symbol: symbol.into(),
+                    company_name: Some("Family Trust".into()),
+                    profitable: false,
+                    market_price_cents: 0,
+                    intrinsic_value_cents: 0,
+                    previous_close_cents: 0,
+                    next_earnings_epoch: None,
+                });
+                s.ingest_fundamentals(f);
+                s.ingest_operating_valuation(symbol.into(), None, env);
+                if matches!(symbol, "SBR" | "SJT") {
+                    assert!(
+                        !s.selected_valuation_values.contains_key(symbol),
+                        "forward published before SEC identity"
+                    );
+                }
+            }
+            let d = offline_detail(&app, symbol);
+            if matches!(symbol, "SBR" | "SJT") {
+                assert!(
+                    d.selected_valuation_model.is_none() && d.selected_valuation_value_cents.is_none()
+                );
+                assert_eq!(
+                    d.valuation_unavailable_reason.as_deref(),
+                    Some("SEC identity pending")
+                );
+            } else {
+                assert_eq!(d.selected_valuation_model, model);
+                assert_eq!(d.selected_valuation_value_cents, Some(amount));
+            }
+        }
+    }
+
+    #[cfg(not(feature = "gui"))]
+    #[test]
+    fn royalty_reassigned_requires_fresh_inputs_and_releases_new_calculation() {
+        use crate::headless::{rank_snapshot, OpportunitySnapshot, ScoringModel};
+        let app = crate::state::AppState::new(":memory:".into());
+        let other = HashMap::from([("SBR".to_string(), 99)]);
+        {
+            let mut s = app.screener.lock().unwrap();
+            seed_royalty_cache(&mut s);
+            s.replace_royalty_scopes(&other, 1_740_690_800);
+        }
+        let waiting = offline_detail(&app, "SBR");
+        assert!(waiting.selected_valuation_value_cents.is_none());
+        assert_eq!(
+            waiting.valuation_unavailable_reason.as_deref(),
+            Some("Fresh issuer inputs pending")
+        );
+        {
+            let mut s = app.screener.lock().unwrap();
+            s.ingest_fundamentals(FundamentalSnapshot {
+                symbol: "SBR".into(),
+                sector_name: Some("Energy".into()),
+                ..Default::default()
+            });
+            assert_eq!(
+                s.fundamentals["SBR"].shares_outstanding, None,
+                "old shares carried over"
+            );
+            s.ingest_fundamentals(FundamentalSnapshot {
+                symbol: "SBR".into(),
+                ..operating_fund()
+            });
+            let fcff = current_operating_fcff(3100);
+            let env = route_runtime_valuation(RuntimeValuationInput {
+                business_class: BusinessClass::OperatingNonFinancial,
+                fundamentals: &s.fundamentals["SBR"],
+                fcff_analysis: Some(&fcff),
+                fcff_failure: None,
+                forward_evidence: Err(ForwardSourceFailure::Transport),
+                market_params: &crate::dcf_model::MarketParams::default_usd(),
+                as_of_epoch_day: 20_665,
+                market_price_cents: None,
+            });
+            s.ingest_operating_valuation("SBR".into(), Some(fcff), env);
+            s.replace_royalty_scopes(&other, 1_740_690_900);
+        }
+        let fresh = offline_detail(&app, "SBR");
+        assert_eq!(fresh.selected_valuation_value_cents, Some(3100));
+        let snap = OpportunitySnapshot::capture(&app.screener, "fixture");
+        let loaded = serde_json::from_slice(&serde_json::to_vec(&snap).unwrap()).unwrap();
+        assert_eq!(
+            rank_snapshot(&loaded, ScoringModel::AggressiveV3, None)[0].dcf_value_cents,
+            Some(3100)
+        );
+        app.screener
+            .lock()
+            .unwrap()
+            .replace_royalty_scopes(&HashMap::new(), 1_740_691_000);
+        let missing = offline_detail(&app, "SBR");
+        assert_eq!(
+            missing.valuation_unavailable_reason.as_deref(),
+            Some("SEC identity pending")
+        );
+        assert!(missing.selected_valuation_value_cents.is_none());
     }
 
     #[test]
@@ -3445,5 +3920,101 @@ mod progressive_merge_tests {
         assert_eq!(merged.recommendation_mean_hundredths, Some(175));
         assert_eq!(merged.low_fair_value_cents, Some(22_000));
         assert_eq!(merged.weighted_analyst_count, Some(35));
+    }
+}
+
+
+// Reviewed unit interests only. Both deeds prohibit running a business or
+// acquiring new properties. Life follows the original rights until depletion
+// or earlier termination, with no assumed fixed expiry or reserve quantity.
+// A new issuer, amended deed, successor or multiple classes requires review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) enum ListingIdentity {
+    Pending,
+    Verified(&'static str),
+    Reassigned(u64),
+}
+
+impl ListingIdentity {
+    // Identity alone never authenticates previously calculated numbers.
+    pub(crate) fn pending(self, linked: Option<u64>) -> bool {
+        match self {
+            Self::Pending => true,
+            Self::Verified(_) => false,
+            Self::Reassigned(cik) => linked != Some(cik),
+        }
+    }
+}
+
+struct FixedPropertyRoyalty {
+    listing: &'static str,
+    cik: u64,
+    accepted_utc: i64,
+    accession: &'static str,
+}
+const FIXED_PROPERTY_ROYALTIES: &[FixedPropertyRoyalty] = &[
+    // Sabine, 10-K FY24 note 1. 2025-02-27 16:13:02 -05:00.
+    // https://www.sec.gov/Archives/edgar/data/710752/000095017025029052/sbr_10-k_2024-12-31.htm
+    FixedPropertyRoyalty {
+        listing: "SBR", cik: 710752, accepted_utc: 1_740_690_782, accession: "0000950170-25-029052",
+    },
+    // San Juan Basin, FY24 terms of the trust. 2025-03-31 14:49:39 -04:00.
+    // https://www.sec.gov/Archives/edgar/data/319655/000095017025047570/sjt_10-k_2024-12-31.htm
+    FixedPropertyRoyalty {
+        listing: "SJT", cik: 319655, accepted_utc: 1_743_446_979, accession: "0000950170-25-047570",
+    },
+];
+
+impl ScreenerState {
+    // Raw state also builds historical fixtures. The running application starts
+    // with no SEC map and the policy in force at startup.
+    pub(crate) fn new_live() -> Self {
+        let mut state = Self::new();
+        state.replace_royalty_scopes(&HashMap::new(), chrono::Utc::now().timestamp());
+        state
+    }
+
+    pub(crate) fn reviewed_at(symbol: &str, cutoff: i64) -> bool {
+        FIXED_PROPERTY_ROYALTIES.iter().any(|p| {
+            p.listing == symbol && (cutoff <= 0 || p.accepted_utc <= cutoff)
+        })
+    }
+
+    // Full replacement, never a sticky per-ticker flag. Require exactly one
+    // listed symbol per reviewed CIK in this SEC map. Never use a name match.
+    pub(crate) fn replace_royalty_scopes(&mut self, map: &HashMap<String, u64>, as_of: i64) {
+        let mut scopes = HashMap::new();
+        // A canonical listing can only put a value on hold. Only a unique
+        // authoritative CIK below can establish rights, including a renamed unit.
+        let active = FIXED_PROPERTY_ROYALTIES.iter().filter(|p| p.accepted_utc <= as_of);
+        for proof in active.clone() {
+            let identity = match map.get(proof.listing).copied() {
+                Some(cik) if cik > 0 && !active.clone().any(|p| p.cik == cik) => {
+                    ListingIdentity::Reassigned(cik)
+                }
+                _ => ListingIdentity::Pending,
+            };
+            scopes.insert(proof.listing.to_owned(), identity);
+        }
+        for proof in active {
+            let mut matching = map.iter().filter(|(_, cik)| **cik == proof.cik);
+            if let (Some((sym, _)), None) = (matching.next(), matching.next()) {
+                scopes.insert(sym.clone(), ListingIdentity::Verified(proof.accession));
+            }
+        }
+        let old = std::mem::replace(&mut self.royalty_scopes, scopes);
+        let mut changed: Vec<_> = old.keys().chain(self.royalty_scopes.keys())
+            .filter(|sym| old.get(*sym) != self.royalty_scopes.get(*sym)).cloned().collect();
+        changed.sort();
+        changed.dedup();
+        for sym in changed {
+            self.clear_dcf(&sym);
+            self.valuation_errors.remove(&sym);
+            let reviewed = self.royalty_scope(&sym);
+            if let Some(f) = self.fundamentals.get_mut(&sym) {
+                f.fixed_royalty_accession = reviewed.map(str::to_owned);
+                f.valuation_issuer_cik = None;
+            }
+        }
     }
 }

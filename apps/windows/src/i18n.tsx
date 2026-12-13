@@ -56,6 +56,18 @@ const T: Record<string, { es: string; en: string }> = {
     es: "Categoría de negocio no catalogada — no se inventa un DCF (fail-closed).",
     en: "Business class not catalogued — no invented DCF (fail-closed).",
   },
+  "detail.dcfIdentityPending": {
+    es: "Datos de identidad del emisor pendientes de verificación en la SEC.",
+    en: "Issuer identity pending SEC verification.",
+  },
+  "detail.dcfIssuerInputsPending": {
+    es: "Faltan datos nuevos para valorar al emisor confirmado.",
+    en: "Waiting for fresh inputs for the confirmed issuer.",
+  },
+  "detail.dcfUnavailableRoyaltyScope": {
+    es: "Regalías sobre activos originales de vida limitada. El modelo operativo a perpetuidad no corresponde.",
+    en: "Royalties on finite original assets. A perpetual operating valuation does not apply.",
+  },
   "detail.dcfUnavailableNotEligible": {
     es: "Este tipo de activo no se valúa con el modelo de equity (ETF/fondo/REIT/crypto).",
     en: "This asset type is not valued with the equity model family (ETF/fund/REIT/crypto).",
