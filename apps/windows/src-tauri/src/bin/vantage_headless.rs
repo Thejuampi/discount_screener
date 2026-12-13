@@ -92,7 +92,7 @@ fn parse_opts(args: &[String]) -> Opts {
 }
 
 fn usage() -> &'static str {
-    "usage: vantage-headless <serve|rank|status|parity|persist|rank-snapshot|history> [options] (forge-ci-probe-a)\n\
+    "usage: vantage-headless <serve|rank|status|parity|persist|rank-snapshot|history> [options] (forge-ci-probe-b)\n\
      common: --addr HOST:PORT   (default 127.0.0.1:7979)\n\
      serve:  --profile sp500|dow|merval|... --semantics android|tauri (feed universe; default android)\n\
      \x20       --data-dir DIR [--market-context] [--allow-remote]\n\
