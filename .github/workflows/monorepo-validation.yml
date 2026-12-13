@@ -1,50 +1,66 @@
-name: Rust CLI
+name: Rust CLI Forge benchmark
 on:
-  pull_request:
   push:
-    branches: [main]
-  workflow_dispatch:
+    branches: [rick/ci-forge-benchmark]
 
 permissions:
   contents: read
 
-concurrency:
-  group: cli-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
-
 jobs:
   cli:
-    name: vantage-headless
+    name: vantage-headless Forge
     runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      FORGE_NO_LLVM_FALLBACK: '1'
+      FORGE_VERBOSE: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Prepare the pinned and signed Forge backend
+        run: |
+          set -euo pipefail
+          start=$SECONDS
+          forge_home=$(mktemp -d "$RUNNER_TEMP/forge.XXXXXXXX")
+          url=https://github.com/0xtlt/forge/releases/download/v0.2.0
+          asset=forge-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+          curl -fsSL --proto '=https' --max-time 45 "$url/$asset" -o "$forge_home/$asset"
+          curl -fsSL --proto '=https' --max-time 20 "$url/$asset.sig" -o "$forge_home/$asset.sig"
+          printf '%s  %s\n' 'd7393143ce863f1f8987c6c6735146918d42846a2f5b22df7fa3643b02dabcd1' "$forge_home/$asset" | sha256sum -c -
+          printf '%s\n' 'releases@forge.prismsdk.dev namespaces="file" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPxKcLxTyESB03w5BRvfMhwcy0bmDVygSPo6IH/Ulu2f' > "$forge_home/allowed_signers"
+          ssh-keygen -Y verify -f "$forge_home/allowed_signers" -I releases@forge.prismsdk.dev -n file -s "$forge_home/$asset.sig" < "$forge_home/$asset"
+          tar --no-same-owner -xzf "$forge_home/$asset" -C "$forge_home"
+          backend="$forge_home/backend/librustc_codegen_forge.so"
+          test -x "$forge_home/bin/forge"
+          test -f "$backend"
+          cargo=$(rustup which --toolchain stable cargo)
+          rustc=$(rustup which --toolchain stable rustc)
+          "$rustc" --version | grep -E '^rustc 1\.100\.1 \(20ddd0171 '
+          printf 'FORGE_HOME=%s\nFORGE_BACKEND=%s\nFORGE_CARGO=%s\nFORGE_RUSTC=%s\n' "$forge_home" "$backend" "$cargo" "$rustc" >> "$GITHUB_ENV"
+          echo "forge_setup_seconds=$((SECONDS-start))"
       - name: Prepare locked dependencies
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          rustc --version
-          cargo fetch --locked --manifest-path apps/windows/src-tauri/Cargo.toml --target x86_64-unknown-linux-gnu
-      - name: Compile only the CLI
-        env:
-          CARGO_PROFILE_DEV_DEBUG: '0'
-          CARGO_INCREMENTAL: '0'
+          time "$FORGE_CARGO" fetch --locked --manifest-path apps/windows/src-tauri/Cargo.toml --target x86_64-unknown-linux-gnu
+      - name: Compile the CLI with Forge, cold
         run: |
           set -euo pipefail
-          dir=$(mktemp -d "$RUNNER_TEMP/cli.XXXXXXXX")
-          time cargo build --frozen --manifest-path apps/windows/src-tauri/Cargo.toml \
-            --bin vantage-headless --no-default-features --target-dir "$dir"
+          manifest=apps/windows/src-tauri/Cargo.toml
+          dir=$(mktemp -d "$RUNNER_TEMP/cli-forge.XXXXXXXX")
+          time "$FORGE_HOME/bin/forge" build --frozen --manifest-path "$manifest" --bin vantage-headless --no-default-features --target-dir "$dir"
           bin="$dir/debug/vantage-headless"
           test -x "$bin"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git diff --exit-code HEAD --
-          tree=$(git rev-parse 'HEAD^{tree}')
           hash=$(sha256sum "$bin" | cut -d' ' -f1)
+          tree=$(git rev-parse 'HEAD^{tree}')
           echo "source=$GITHUB_SHA tree=$tree cli=$hash"
-          printf 'BIN=%s\nHASH=%s\nBUILT_SHA=%s\n' "$bin" "$hash" "$GITHUB_SHA" >> "$GITHUB_ENV"
+          printf 'BIN=%s\nHASH=%s\n' "$bin" "$hash" >> "$GITHUB_ENV"
       - name: Offline CLI verdict (2 seconds total)
         run: |
           set -euo pipefail
-          test "$BUILT_SHA" = "$GITHUB_SHA"
           exec python3 -IB tools/cli/gate.py "$BIN" "$HASH"
