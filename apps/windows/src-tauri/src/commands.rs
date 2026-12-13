@@ -236,6 +236,7 @@ pub(crate) struct OpportunityProjectionInput {
     pub(crate) hourly: Option<crate::engine::ChartSummary>,
     pub(crate) daily_candles: Vec<HistoricalCandle>,
     pub(crate) dcf_analysis: Option<crate::dcf_model::DcfAnalysis>,
+    pub(crate) fcff_quality: Option<crate::operating_valuation::ModelQuality>,
     pub(crate) crypto_setup: Option<(i32, &'static str)>,
 }
 
@@ -264,6 +265,7 @@ pub(crate) fn capture_opportunity_projection(
                     .cloned()
                     .unwrap_or_default(),
                 dcf_analysis: screener.selected_dcf_analysis(symbol).cloned(),
+                fcff_quality: screener.fcff_quality(symbol),
                 crypto_setup: screener
                     .crypto_metrics
                     .get(symbol)
@@ -304,6 +306,7 @@ pub(crate) fn project_opportunity_rows<F: FnOnce()>(
                 hourly,
                 daily_candles,
                 dcf_analysis,
+                fcff_quality,
                 crypto_setup,
             } = input;
             let daily = daily.as_ref();
@@ -334,7 +337,7 @@ pub(crate) fn project_opportunity_rows<F: FnOnce()>(
                     let (fs, fsig) = score_fundamentals_v2(&row, bench);
                     let (ts, tsig, tb) =
                         score_technicals_v3(weekly, daily, hourly, daily_candles_ref);
-                    let (fr, frsig) = score_forecast_v2(&row);
+                    let (fr, frsig) = score_forecast_v2(&row, dcf_analysis, fcff_quality);
                     let comp = composite_score_v2(fs, ts, fr);
                     let tech_only = is_crypto(row.symbol.as_str()) || is_etf(row.symbol.as_str());
                     let dec = decision_state(
@@ -5933,7 +5936,11 @@ fn spawn_feed_workers(
                                 let (fund_score, _) = score_fundamentals_v2(&row, bench_for);
                                 let (tech_score, _, _) =
                                     score_technicals_v3(weekly, daily, hourly, candles_ref);
-                                let (fore_score, _) = score_forecast_v2(&row);
+                                let (fore_score, _) = score_forecast_v2(
+                                    &row,
+                                    s.selected_dcf_analysis(&row.symbol),
+                                    s.fcff_quality(&row.symbol),
+                                );
                                 let composite =
                                     composite_score_v2(fund_score, tech_score, fore_score);
                                 let technical_only = is_crypto(&row.symbol) || is_etf(&row.symbol);
