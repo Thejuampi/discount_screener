@@ -27,7 +27,8 @@ jobs:
         run: |
           set -euo pipefail
           start=$SECONDS
-          forge_home=$(mktemp -d "$RUNNER_TEMP/forge.XXXXXXXX")
+          forge_home="$RUNNER_TEMP/forge-ci-tool"
+          mkdir -m 700 "$forge_home"
           url=https://github.com/0xtlt/forge/releases/download/v0.2.0
           asset=forge-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
           curl -fsSL --proto '=https' --max-time 45 "$url/$asset" -o "$forge_home/$asset"
@@ -52,14 +53,16 @@ jobs:
           manifest=apps/windows/src-tauri/Cargo.toml
           image=${ImageVersion:?hosted image identity missing}
           cfg=$(sha256sum "$manifest" apps/windows/src-tauri/Cargo.lock apps/windows/src-tauri/valuation-core/Cargo.toml | sha256sum | cut -d' ' -f1)
-          prefix="forge-store-incr-v1-$RUNNER_OS-$RUNNER_ARCH-$image-rust-20ddd0171-$cfg-"
+          prefix="forge-store-incr-v2-$RUNNER_OS-$RUNNER_ARCH-$image-rust-20ddd0171-$cfg-"
           echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
           echo "key=$prefix$GITHUB_SHA" >> "$GITHUB_OUTPUT"
       - name: Restore the Forge store and incremental sessions
         id: restore
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: ${{ runner.temp }}/forge-store
+          path: |
+            ${{ runner.temp }}/forge-store
+            ${{ runner.temp }}/forge-ci-tool/native-cache
           key: ${{ steps.identity.outputs.key }}
           restore-keys: |
             ${{ steps.identity.outputs.prefix }}
@@ -72,7 +75,9 @@ jobs:
         run: |
           set -euo pipefail
           manifest=apps/windows/src-tauri/Cargo.toml
-          dir=$(mktemp -d "$RUNNER_TEMP/forge-target.XXXXXXXX")
+          dir="$GITHUB_WORKSPACE/apps/windows/src-tauri/target/forge-ci"
+          test ! -e "$dir"
+          mkdir -p "$dir"
           time "$FORGE_HOME/bin/forge" build --frozen --manifest-path "$manifest" --bin vantage-headless --no-default-features --target-dir "$dir"
           bin="$dir/debug/vantage-headless"
           test -x "$bin"
@@ -96,9 +101,13 @@ jobs:
           set -euo pipefail
           python3 -IB tools/cli/prepare-forge-store.py "$FORGE_STORE" "$RUNNER_TEMP"
           du -sh "$FORGE_STORE"
+          test -d "$FORGE_HOME/native-cache"
+          du -sh "$FORGE_HOME/native-cache"
       - name: Save reusable artifacts for the next runner
         if: steps.restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: ${{ runner.temp }}/forge-store
+          path: |
+            ${{ runner.temp }}/forge-store
+            ${{ runner.temp }}/forge-ci-tool/native-cache
           key: ${{ steps.identity.outputs.key }}
