@@ -51,6 +51,12 @@ pub struct SnapshotRow {
     /// `FinancialClassPolicy.classify(fundamentals)`; `None` = no fundamentals snapshot.
     #[serde(default)]
     business_class: Option<crate::dcf_model::BusinessClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixed_royalty_accession: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    identity_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    valuation_issuer_cik: Option<u64>,
     /// External (Street) signal as ingested: (fair value cents, age seconds).
     #[serde(default)]
     external: Option<(i64, u64)>,
@@ -307,6 +313,10 @@ impl OpportunitySnapshot {
                 crypto_setup: i.crypto_setup.map(|(s, l)| (s, l.to_string())),
                 year: year.get(&i.row.symbol).cloned(),
                 business_class: classes.get(&i.row.symbol).copied(),
+                identity_pending: false,
+                valuation_issuer_cik: funds.get(&i.row.symbol).and_then(|f| f.valuation_issuer_cik),
+                fixed_royalty_accession: funds.get(&i.row.symbol)
+                    .and_then(|f| f.fixed_royalty_accession.clone()),
                 external: externals.get(&i.row.symbol).map(|e| e.0),
                 external_analysts: externals.get(&i.row.symbol).and_then(|e| e.1),
                 android_target: externals.get(&i.row.symbol).map(|e| e.2),
@@ -320,10 +330,40 @@ impl OpportunitySnapshot {
                 row: i.row,
             })
             .collect();
-        Self {
+        let mut result = Self {
             profile: profile.to_string(),
             captured_at_epoch: chrono::Utc::now().timestamp(),
             rows,
+        };
+        result.apply_royalty_scopes(&screener.lock().unwrap());
+        result
+    }
+
+    // The SEC map can arrive before any quote or fundamentals. Apply it
+    // before projecting either live or restored rows, leaving Street intact.
+    fn apply_royalty_scopes(&mut self, s: &ScreenerState) {
+        for entry in &mut self.rows {
+            let Some(identity) = s.listing_identity(&entry.row.symbol) else { continue };
+            entry.identity_pending = identity.pending(entry.valuation_issuer_cik);
+            if entry.identity_pending {
+                if entry.fixed_royalty_accession.take().is_some() {
+                    entry.business_class = None;
+                }
+                // Raw archive fields are history, never a replacement issuer's target.
+                if matches!(identity, crate::engine::ListingIdentity::Reassigned(_)) {
+                    entry.row.dcf_value_cents = None;
+                    entry.dcf_analysis = None;
+                }
+                continue;
+            }
+            let Some(id) = s.royalty_scope(&entry.row.symbol) else { continue };
+            entry.business_class = Some(crate::dcf_model::BusinessClass::NotEligible);
+            entry.fixed_royalty_accession = Some(id.to_owned());
+            entry.row.dcf_value_cents = None;
+            entry.dcf_analysis = None;
+            entry.android_dcf = AndroidDcfFacts::bulk_load(
+                entry.business_class, None, entry.row.market_price_cents, None,
+            );
         }
     }
 
@@ -348,13 +388,30 @@ impl OpportunitySnapshot {
         std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
     }
 
+    // Both rankers project from the same read-only history. A native frozen
+    // replay uses its capture instant, never today's map or a new fetch.
+    fn rank_input<'a>(&self, row: &'a SnapshotRow) -> std::borrow::Cow<'a, SnapshotRow> {
+        let legacy = row.valuation_issuer_cik.is_none()
+            && ScreenerState::reviewed_at(&row.row.symbol, self.captured_at_epoch);
+        if !row.identity_pending && !legacy && row.fixed_royalty_accession.is_none() {
+            return std::borrow::Cow::Borrowed(row);
+        }
+        let mut clean = row.clone();
+        clean.row.dcf_value_cents = None;
+        clean.dcf_analysis = None;
+        if clean.fixed_royalty_accession.is_none() {
+            clean.android_dcf = None;
+        }
+        std::borrow::Cow::Owned(clean)
+    }
+
     fn to_projection(&self, model: ScoringModel) -> OpportunityProjection {
         OpportunityProjection {
             model,
             rows: self
                 .rows
                 .iter()
-                .cloned()
+                .map(|r| self.rank_input(r).into_owned())
                 .map(|r| OpportunityProjectionInput {
                     row: r.row,
                     daily: r.daily,
@@ -612,7 +669,7 @@ pub fn android_class(
         f.industry_name.as_deref(),
         f.sector_key.as_deref(),
         f.industry_key.as_deref(),
-        false,
+        f.fixed_royalty_accession.is_some(),
     )
 }
 
@@ -1003,6 +1060,8 @@ pub fn evaluate_android_v3(
         }
         // Duplicate snapshot rows are evaluated (and ranked) exactly as on main.
         seen.insert(sym.to_string());
+        let projected = snapshot.rank_input(r);
+        let r = projected.as_ref();
         let row = android_row(r);
         let (status, reason) = match row.qualification {
             QualificationStatus::Qualified => ("ok", "qualified".to_string()),
@@ -1316,8 +1375,15 @@ impl HeadlessEngine {
         if !live.is_empty() {
             return (Arc::new(live), "live");
         }
-        match self.persisted.lock().unwrap().clone() {
-            Some(p) => (p, "persisted"),
+        let persisted = self.persisted.lock().unwrap().clone();
+        match persisted {
+            Some(mut p) => {
+                let s = self.state.screener.lock().unwrap();
+                if p.rows.iter().any(|r| s.listing_identity(&r.row.symbol).is_some()) {
+                    Arc::make_mut(&mut p).apply_royalty_scopes(&s);
+                }
+                (p, "persisted")
+            }
             None => (Arc::new(live), "live"),
         }
     }

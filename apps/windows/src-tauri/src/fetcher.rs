@@ -262,6 +262,66 @@ pub struct YahooClient {
     html_fallback: bool,
 }
 
+/// Keep a yield with its own observation time. A daily bar can be stamped
+/// at the open, so its timestamp does not establish when the close was known.
+/// The caller uses provisional parameters when this evidence is incomplete.
+fn paired_us_10y(resp: &Value, received_at: i64, cutoff: i64) -> Option<(i32, i64)> {
+    let meta = resp.pointer("/chart/result/0/meta")?;
+    let percent = meta.get("regularMarketPrice")?.as_f64()?;
+    let observed_at = meta.get("regularMarketTime")?.as_i64()?;
+    if !(0.5..=20.0).contains(&percent)
+        || observed_at <= 0
+        || observed_at > received_at
+        || received_at > cutoff
+    {
+        return None;
+    }
+    Some(((percent * 100.0).round() as i32, observed_at))
+}
+
+#[cfg(test)]
+mod us_10y_observation_tests {
+    use super::paired_us_10y;
+    use serde_json::json;
+
+    const CUT: i64 = 1_690_574_400;
+
+    #[test]
+    fn paired_quote_keeps_its_own_observation_time() {
+        for time in [CUT, CUT - 365 * 86_400] {
+            let response = json!({"chart":{"result":[{"meta":{
+                "regularMarketPrice":3.20, "regularMarketTime":time
+            }}]}});
+            assert_eq!(paired_us_10y(&response, CUT, CUT), Some((320, time)));
+        }
+    }
+
+    #[test]
+    fn a_daily_close_cannot_borrow_a_newer_metadata_timestamp() {
+        let response = json!({"chart":{"result":[{
+            "meta":{"regularMarketTime":CUT}, "timestamp":[CUT-86_400,CUT],
+            "indicators":{"quote":[{"close":[3.20,null]}]}
+        }]}});
+        assert_eq!(paired_us_10y(&response, CUT, CUT), None);
+    }
+
+    #[test]
+    fn an_undated_quote_cannot_borrow_the_receipt_time() {
+        let response = json!({"chart":{"result":[{"meta":{"regularMarketPrice":4.5}}]}});
+        assert_eq!(paired_us_10y(&response, CUT, CUT), None);
+    }
+
+    #[test]
+    fn observation_and_receipt_must_both_be_available() {
+        let response = json!({"chart":{"result":[{"meta":{
+            "regularMarketPrice":4.5, "regularMarketTime":CUT+1
+        }}]}});
+        assert_eq!(paired_us_10y(&response, CUT, CUT), None);
+        assert_eq!(paired_us_10y(&response, CUT+1, CUT), None);
+        assert_eq!(paired_us_10y(&response, CUT+1, CUT+1), Some((450, CUT+1)));
+    }
+}
+
 impl YahooClient {
     pub fn new() -> io::Result<Self> {
         Self::with_options(false)
@@ -440,34 +500,11 @@ impl YahooClient {
             .ok()?
             .json::<Value>()
             .ok()?;
-        // ^TNX regularMarketPrice is percent (e.g. 4.25 → 425 bps).
-        let yield_pct = resp
-            .pointer("/chart/result/0/meta/regularMarketPrice")
-            .and_then(|v| v.as_f64())
-            .or_else(|| {
-                resp.pointer("/chart/result/0/indicators/quote/0/close")
-                    .and_then(|v| v.as_array())
-                    .and_then(|closes| {
-                        closes
-                            .iter()
-                            .rev()
-                            .find_map(|v| v.as_f64().filter(|p| p.is_finite() && *p > 0.0))
-                    })
-            })?;
-        if !(0.5..=20.0).contains(&yield_pct) {
-            return None;
-        }
-        let rf_bps = (yield_pct * 100.0).round() as i32;
-        let as_of = resp
-            .pointer("/chart/result/0/meta/regularMarketTime")
-            .and_then(|v| v.as_i64())
-            .unwrap_or_else(|| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0)
-            });
-        Some((rf_bps, as_of))
+        let received = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs() as i64;
+        paired_us_10y(&resp, received, received)
     }
 
     /// Seconds left on Yahoo rate-limit cooldown (0 if clear).

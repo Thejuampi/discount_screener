@@ -192,7 +192,7 @@ impl AppState {
         }
 
         Ok(Self {
-            screener: Arc::new(Mutex::new(ScreenerState::new())),
+            screener: Arc::new(Mutex::new(ScreenerState::new_live())),
             feed_status: Arc::new(Mutex::new(FeedStatus {
                 profile_name: profile.clone(),
                 last_error,

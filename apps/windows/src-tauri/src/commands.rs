@@ -974,6 +974,11 @@ fn request_demand_valuation_if_needed(symbol: &str, state: &AppState) {
         if !generation_is_current(&state.feed_generation, generation) {
             return;
         }
+        // The SEC worker resolves these two listings independently of Detail.
+        // Do not repeatedly schedule a valuation to discover the same missing ID.
+        if s.identity_pending(symbol) {
+            return;
+        }
         // Need fundamentals before EDGAR compute is useful. Missing shares may
         // be recovered from SEC DEI in the demand path below; do not refuse
         // before trying the provider fallback.
@@ -986,7 +991,7 @@ fn request_demand_valuation_if_needed(symbol: &str, state: &AppState) {
             fund.industry_name.as_deref(),
             fund.sector_key.as_deref(),
             fund.industry_key.as_deref(),
-            false,
+            fund.fixed_royalty_accession.is_some(),
         );
         if matches!(
             class,
@@ -1147,7 +1152,7 @@ fn record_demand_valuation_failure(
             fund.industry_name.as_deref(),
             fund.sector_key.as_deref(),
             fund.industry_key.as_deref(),
-            false,
+            fund.fixed_royalty_accession.is_some(),
         );
         Some((fund, class, error.to_string()))
     };
@@ -1174,6 +1179,21 @@ fn record_demand_valuation_failure(
         },
     );
     let _ = clear_dcf_and_ingest_operating_if_current(&gate, generation, symbol, envelope);
+}
+
+// Caller holds the SEC cache mutex, never the screener mutex.
+fn publish_sec_map(
+    gate: &EnrichmentGate, generation: u64, cache: &mut Option<HashMap<String, u64>>,
+    ids: edgar::SecIdentities, as_of: i64,
+) -> bool {
+    gate.mutate(generation, |s| {
+        let mut eligible = std::borrow::Cow::Borrowed(&ids.lookup);
+        if !ids.ambiguous.is_empty() {
+            eligible.to_mut().retain(|_, cik| !ids.ambiguous.contains(cik));
+        }
+        s.replace_royalty_scopes(&eligible, as_of);
+        *cache = Some(ids.lookup);
+    })
 }
 
 fn current_epoch_day() -> i64 {
@@ -1247,6 +1267,7 @@ fn dcf_revision_key(state: &crate::engine::ScreenerState, symbol: &str) -> Vec<u
         state.dcf_values.get(symbol),
         state.operating_valuations.get(symbol),
         state.valuation_errors.get(symbol),
+        state.listing_identity(symbol),
     ))
     .expect("valuation state is serializable")
 }
@@ -1258,7 +1279,8 @@ fn demand_publication_inputs_are_current(
     price: Option<i64>,
     captured_dcf_revision: &[u8],
 ) -> bool {
-    demand_inputs_are_current(state, symbol, fund, price)
+    !state.identity_pending(symbol)
+        && demand_inputs_are_current(state, symbol, fund, price)
         && dcf_revision_key(state, symbol) == captured_dcf_revision
 }
 
@@ -1335,7 +1357,7 @@ where
             fund.industry_name.as_deref(),
             fund.sector_key.as_deref(),
             fund.industry_key.as_deref(),
-            false,
+            fund.fixed_royalty_accession.is_some(),
         );
         let existing_fcff = s.dcf_analyses.get(symbol).cloned().filter(|analysis| {
             analysis.model == crate::dcf_model::ValuationModel::FcffWacc
@@ -1410,7 +1432,10 @@ where
             let client = edgar::edgar_client();
             let mut guard = cik_cache.lock().unwrap();
             if guard.is_none() {
-                *guard = Some(edgar::fetch_cik_map(&client)?);
+                let map = edgar::fetch_sec_identities(&client)?;
+                if !publish_sec_map(gate, generation, &mut guard, map, chrono::Utc::now().timestamp()) {
+                    return Err(DEMAND_INPUTS_CHANGED.into());
+                }
             }
             guard
                 .as_ref()
@@ -1515,7 +1540,10 @@ where
             let client = edgar::edgar_client();
             let mut guard = cik_cache.lock().unwrap();
             if guard.is_none() {
-                *guard = Some(edgar::fetch_cik_map(&client)?);
+                let map = edgar::fetch_sec_identities(&client)?;
+                if !publish_sec_map(gate, generation, &mut guard, map, chrono::Utc::now().timestamp()) {
+                    return Err(DEMAND_INPUTS_CHANGED.into());
+                }
             }
             guard
                 .as_ref()
@@ -1523,6 +1551,16 @@ where
                 .ok_or_else(|| format!("no CIK for {symbol}"))
         })()
     });
+    // Cold lookup may have invalidated this request and cleared cached candidates.
+    {
+        let state = gate.screener.lock().unwrap();
+        if !demand_inputs_are_current(&state, symbol, &fund, price) {
+            return Err(DEMAND_INPUTS_CHANGED.into());
+        }
+        if state.identity_pending(symbol) {
+            return Ok(());
+        }
+    }
     match cik_result {
         Some(Ok(cik)) => {
             let mut shares_resolved_from_sec = false;
@@ -5678,6 +5716,7 @@ fn spawn_feed_workers(
         let feed_status = Arc::clone(&state.feed_status);
         let feed_gen = Arc::clone(&feed_gen);
         let gate = gate.clone();
+        let sec_cache = Arc::clone(&state.edgar_cik_map);
 
         thread::Builder::new()
             .name("edgar-dcf".to_string())
@@ -5692,7 +5731,7 @@ fn spawn_feed_workers(
                 let mut insider_schedule = InsiderRefreshSchedule::default();
                 let mut financial_dcf_schedule = FinancialDcfSchedule::default();
 
-                let cik_map: HashMap<String, u64> = match edgar::fetch_cik_map(&edgar_client) {
+                let ids = match edgar::fetch_sec_identities(&edgar_client) {
                     Ok(m) => m,
                     Err(e) => {
                         let _ = mutate_current_feed_status(
@@ -5705,6 +5744,11 @@ fn spawn_feed_workers(
                     }
                 };
 
+                let cik_map = ids.lookup.clone();
+                if !publish_sec_map(&gate, generation, &mut sec_cache.lock().unwrap(),
+                    ids, chrono::Utc::now().timestamp()) {
+                    return;
+                }
                 loop {
                     if !generation_is_current(&feed_gen, generation) {
                         return;
@@ -5748,7 +5792,7 @@ fn spawn_feed_workers(
                                         fund.industry_name.as_deref(),
                                         fund.sector_key.as_deref(),
                                         fund.industry_key.as_deref(),
-                                        false,
+                                        fund.fixed_royalty_accession.is_some(),
                                     )
                                 })
                                 .unwrap_or(crate::dcf_model::BusinessClass::Unclassified)
@@ -7162,4 +7206,255 @@ mod qa_universe_apply_tests {
         // Ensure we did not replace Arc membership with a larger list.
         assert!(Arc::ptr_eq(&before, &after) || before_set == after_set);
     }
+}
+
+#[cfg(all(test, not(feature = "gui")))]
+mod royalty_scope_tests {
+    use super::*;
+    use crate::headless::OpportunitySnapshot;
+    use serde_json::json;
+
+    const SBR: &str = "0000950170-25-029052";
+    const SJT: &str = "0000950170-25-047570";
+
+    fn publish(app: &AppState, tickers: serde_json::Value, cutoff: &str) {
+        let timestamp = chrono::DateTime::parse_from_rfc3339(cutoff).unwrap().timestamp();
+        assert!(publish_sec_map(
+            &EnrichmentGate::from_app(app),
+            app.feed_generation.load(Ordering::SeqCst),
+            &mut app.edgar_cik_map.lock().unwrap(),
+            edgar::parse_cik_map(&tickers),
+            timestamp,
+        ));
+    }
+
+    fn check(app: &AppState, symbol: &str, class: &str, proof: Option<&str>) {
+        // Reserve the request so a regression can never launch a provider worker.
+        app.valuation_inflight.lock().unwrap().insert((
+            app.feed_generation.load(Ordering::SeqCst), symbol.to_string(),
+        ));
+        let detail = get_symbol_detail(symbol.to_string(), State::from_ref(app)).unwrap();
+        let snap = OpportunitySnapshot::capture(&app.screener, "fixture");
+        let json = serde_json::to_value(&snap).unwrap();
+        let row = json["rows"].as_array().unwrap().iter()
+            .find(|r| r["row"]["symbol"] == symbol).unwrap();
+        assert_eq!(row["business_class"], class, "{symbol}");
+        assert_eq!(row["fixed_royalty_accession"].as_str(), proof);
+        assert_eq!(detail.fundamentals.fixed_royalty_accession.as_deref(), proof);
+        let why = detail.valuation_unavailable_reason.unwrap_or_default().to_lowercase();
+        if let Some(id) = proof {
+            assert_eq!(detail.valuation_status, Some(crate::operating_valuation::RouteStatus::NotEligible));
+            assert!(why.contains("fixed-property royalty") && why.contains(id), "{why}");
+            assert!(!why.contains("etf") && !why.contains("non-equity"));
+            assert!(detail.selected_valuation_value_cents.is_none());
+            assert!(detail.selected_valuation_model.is_none());
+        } else {
+            assert!(!why.contains("royalty"), "{why}");
+        }
+    }
+
+    #[test]
+    fn royalty_scope_matches_publication_and_instrument_in_detail_and_cli() {
+        let app = AppState::new(":memory:".into());
+        let map = json!({
+            "0":{"ticker":"SBR","cik_str":710752,"title":"Sabine Royalty Trust"},
+            "1":{"ticker":"SJT","cik_str":319655,"title":"San Juan Basin Royalty Trust"},
+            "2":{"ticker":"DVN","cik_str":3,"title":"energy control"},
+            "3":{"ticker":"PIPECO","cik_str":4,"title":"midstream control"}
+        });
+        // The two controls have synthetic unrelated CIKs. SJT has no verified
+        // provider classification. Only its SEC identity and terms are used.
+        publish(&app, map.clone(), "2025-02-27T16:13:01-05:00");
+        for symbol in ["SBR", "SJT", "DVN", "PIPECO"] {
+            let profile = match symbol {
+                "SJT" => json!({}),
+                "DVN" => json!({"sector":"Energy","industry":"Oil & Gas E&P",
+                                "sectorKey":"energy","industryKey":"oil-gas-e-p"}),
+                _ => json!({"sector":"Energy","industry":"Oil & Gas Midstream"}),
+            };
+            let body = json!({"quoteSummary":{"result":[{"summaryProfile":profile}]}});
+            let f = crate::quote_summary::parse_quote_summary(&body, symbol)
+                .fundamentals.unwrap();
+            let mut s = app.screener.lock().unwrap();
+            s.ingest_snapshot(crate::engine::MarketSnapshot {
+                symbol: symbol.into(), company_name: None, profitable: false,
+                market_price_cents: 0, intrinsic_value_cents: 0,
+                previous_close_cents: 0, next_earnings_epoch: None,
+            });
+            s.ingest_fundamentals(f);
+        }
+        check(&app, "SBR", "operating_non_financial", None);
+        publish(&app, map.clone(), "2025-02-27T16:13:02-05:00");
+        check(&app, "SBR", "not_eligible", Some(SBR));
+        publish(&app, map.clone(), "2025-03-31T14:49:38-04:00");
+        check(&app, "SJT", "unclassified", None);
+        let now = "2025-03-31T14:49:39-04:00";
+        publish(&app, map.clone(), now);
+        check(&app, "SJT", "not_eligible", Some(SJT));
+        check(&app, "SBR", "not_eligible", Some(SBR));
+        for symbol in ["DVN", "PIPECO"] {
+            check(&app, symbol, "operating_non_financial", None);
+        }
+        let mut conflict = map.clone();
+        conflict["4"] = json!({"ticker":"sbr","cik_str":99,"title":"different issuer"});
+        publish(&app, conflict, now);
+        check(&app, "SBR", "operating_non_financial", None);
+        publish(&app, map.clone(), now);
+        check(&app, "SBR", "not_eligible", Some(SBR));
+        let mut reused = map.clone();
+        reused["0"]["cik_str"] = json!(99);
+        publish(&app, reused, now);
+        check(&app, "SBR", "operating_non_financial", None);
+        publish(&app, map, now);
+        publish(&app, json!({}), now);
+        check(&app, "SBR", "operating_non_financial", None);
+    }
+
+    #[test]
+    fn royalty_scope_conflicting_secondary_listing_must_not_create_uniqueness() {
+        let app = AppState::new(":memory:".into());
+        let map = json!({
+            "0":{"ticker":"ALT","cik_str":710752,"title":"second class"},
+            "1":{"ticker":"SBR","cik_str":710752,"title":"Sabine"},
+            "2":{"ticker":"ALT","cik_str":999999,"title":"other issuer"}
+        });
+        let mut s = app.screener.lock().unwrap();
+        s.ingest_snapshot(crate::engine::MarketSnapshot {
+            symbol:"SBR".into(), company_name:None, profitable:false, market_price_cents:0,
+            intrinsic_value_cents:0, previous_close_cents:0, next_earnings_epoch:None,
+        });
+        s.ingest_fundamentals(crate::engine::FundamentalSnapshot {
+            symbol:"SBR".into(), sector_name:Some("Energy".into()),
+            industry_name:Some("Oil & Gas Midstream".into()), ..Default::default()
+        });
+        drop(s);
+        publish(&app, map, "2025-04-01T00:00:00Z");
+        let lookup = app.edgar_cik_map.lock().unwrap().clone().unwrap();
+        assert_eq!(lookup.get("SBR"), Some(&710752));
+        assert!(!lookup.contains_key("ALT"));
+        check(&app, "SBR", "operating_non_financial", None);
+    }
+
+    #[test]
+    fn royalty_scope_quote_without_fundamentals_has_reason_and_status() {
+        let app = AppState::new(":memory:".into());
+        publish(&app, json!({"0":{"ticker":"SBR","cik_str":710752,"title":"unused"}}),
+                "2025-04-01T00:00:00Z");
+        app.screener.lock().unwrap().ingest_snapshot(crate::engine::MarketSnapshot {
+            symbol:"SBR".into(), company_name:None, profitable:false, market_price_cents:0,
+            intrinsic_value_cents:0, previous_close_cents:0, next_earnings_epoch:None,
+        });
+        check(&app, "SBR", "not_eligible", Some(SBR));
+    }
+}
+
+#[cfg(all(test, not(feature = "gui")))]
+#[test]
+fn royalty_probe_missing_sec_no_forward() {
+    let app = AppState::new(":memory:".into());
+    let generation = app.feed_generation.load(Ordering::SeqCst);
+    let mut context = {
+        let mut s = app.screener.lock().unwrap();
+        s.ingest_snapshot(crate::engine::MarketSnapshot {
+            symbol: "SBR".into(),
+            company_name: None,
+            profitable: false,
+            market_price_cents: 0,
+            intrinsic_value_cents: 0,
+            previous_close_cents: 0,
+            next_earnings_epoch: None,
+        });
+        s.ingest_fundamentals(crate::engine::FundamentalSnapshot {
+            symbol: "SBR".into(),
+            sector_name: Some("Energy".into()),
+            industry_name: Some("Oil & Gas Midstream".into()),
+            ..Default::default()
+        });
+        DemandFailureContext::capture(&s, "SBR")
+    };
+    // No lookup possible. The existing, already resolved empty map takes the
+    // same Err branch as a failed SEC request, without making that request.
+    *app.edgar_cik_map.lock().unwrap() = Some(HashMap::new());
+    compute_demand_valuation_once(
+        "SBR",
+        &EnrichmentGate::from_app(&app),
+        &app.edgar_cik_map,
+        &None,
+        generation,
+        &mut context,
+    )
+    .unwrap();
+    app.valuation_inflight
+        .lock()
+        .unwrap()
+        .insert((generation, "SBR".into()));
+    let d = get_symbol_detail("SBR".into(), State::from_ref(&app)).unwrap();
+    assert_eq!(
+        d.valuation_unavailable_reason.as_deref(),
+        Some("SEC identity pending")
+    );
+    assert!(d.selected_valuation_value_cents.is_none() && d.selected_valuation_model.is_none());
+}
+
+#[cfg(all(test, not(feature = "gui")))]
+#[test]
+fn royalty_pending_profile_switch_fences_stale_identity_and_valuation() {
+    let app = AppState::new(":memory:".into());
+    let gate = EnrichmentGate::from_app(&app);
+    let generation = app.feed_generation.load(Ordering::SeqCst);
+    let publish = |gen, cik| {
+        let body = serde_json::json!({"0":{"ticker":"SBR","title":"unused","cik_str":cik}});
+        publish_sec_map(
+            &gate,
+            gen,
+            &mut app.edgar_cik_map.lock().unwrap(),
+            edgar::parse_cik_map(&body),
+            1_740_700_000,
+        )
+    };
+    let stage = || {
+        let mut s = app.screener.lock().unwrap();
+        s.ingest_snapshot(crate::engine::MarketSnapshot {
+            symbol: "SBR".into(),
+            company_name: None,
+            profitable: false,
+            market_price_cents: 0,
+            intrinsic_value_cents: 0,
+            previous_close_cents: 0,
+            next_earnings_epoch: None,
+        });
+        s.ingest_fundamentals(crate::engine::FundamentalSnapshot {
+            symbol: "SBR".into(),
+            sector_name: Some("Energy".into()),
+            industry_name: Some("Oil & Gas Midstream".into()),
+            ..Default::default()
+        });
+        (s.fundamentals["SBR"].clone(), dcf_revision_key(&s, "SBR"))
+    };
+    let (fund, revision) = stage();
+    assert!(publish(generation, 99));
+    let s = app.screener.lock().unwrap();
+    assert!(
+        !demand_publication_inputs_are_current(&s, "SBR", &fund, Some(0), &revision),
+        "stale pre-map calculation"
+    );
+    drop(s);
+    assert!(publish(generation, 710752));
+    let next = app.feed_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    assert!(clear_universe_if_current(&gate, next));
+    assert!(!publish(generation, 99));
+    stage();
+    app.valuation_inflight
+        .lock()
+        .unwrap()
+        .insert((next, "SBR".into()));
+    let detail = get_symbol_detail("SBR".into(), State::from_ref(&app)).unwrap();
+    assert_eq!(
+        detail.valuation_status,
+        Some(crate::operating_valuation::RouteStatus::NotEligible)
+    );
+    assert_eq!(
+        app.edgar_cik_map.lock().unwrap().as_ref().unwrap()["SBR"],
+        710752
+    );
 }
