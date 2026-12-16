@@ -43,26 +43,66 @@ internal fun valuationCardLines(
     if (price != null) {
         add(ValuationCardLine("${ui.lastPriceLabel} ${money(price)}", ValuationLineRole.Price))
     }
+    judgmentReferenceLines(ui).forEach { line ->
+        add(ValuationCardLine(line, ValuationLineRole.Series))
+    }
     ui.caveatLines.forEach { line -> add(ValuationCardLine(line, ValuationLineRole.Caveat)) }
     modelReasonLines(ui).forEach { line -> add(ValuationCardLine(line, ValuationLineRole.Reason)) }
     ui.officialGapBps?.let { bps ->
         add(ValuationCardLine("Identity vs analyst $bps bps", ValuationLineRole.Gap))
     }
-    honestyPairLines(ui).forEach { line ->
+    val modelBaseInRange = ui.modelBaseCents != null && ui.modelBaseCents == ui.identityBaseCents
+    honestyPairLines(ui).filterNot { modelBaseInRange && it == ui.honestValueLine }.forEach { line ->
         var role = when (line) {
             ui.honestValueLine -> ValuationLineRole.HonestAnchor
-            ui.nonHonestReason -> ValuationLineRole.BentReason
+            ui.nonHonestReason -> if (ui.nonHonestValueLine != null) ValuationLineRole.BentReason else ValuationLineRole.Reason
             else -> ValuationLineRole.BentAnchor
         }
         add(ValuationCardLine(line, role))
     }
     ui.nonHonestLines.forEach { line -> add(ValuationCardLine(line, ValuationLineRole.KnobNote)) }
-    judgmentReferenceLines(ui).forEach { line ->
-        add(ValuationCardLine(line, ValuationLineRole.Series))
-    }
-    var ownModel = ownModelLines(ui)
-    if (ownModel.isNotEmpty()) {
-        ownModel.forEach { line -> add(ValuationCardLine(line, ValuationLineRole.OwnModel)) }
+    val ownModel = ownModelLines(ui, excludeCents = ui.modelBaseCents)
+    ownModel.forEach { line -> add(ValuationCardLine(line, ValuationLineRole.OwnModel)) }
+    if (ui.modelBaseCents != null || ownModel.isNotEmpty()) {
         add(ValuationCardLine(ui.horizonPriceNote, ValuationLineRole.OwnModelNote))
+    }
+}
+
+internal fun honestyPairLines(ui: ValuationJudgmentUi): List<String> = listOfNotNull(
+    ui.honestValueLine,
+    ui.nonHonestValueLine,
+    ui.nonHonestReason,
+)
+
+internal fun modelReasonLines(ui: ValuationJudgmentUi): List<String> =
+    ui.reasonLines.filterNot { line ->
+        line == "Primary is the analyst range." || line == "Primary is the identity model."
+    }
+
+/** Our own model. It shows small, under the anchor, and the score never reads it. */
+internal fun ownModelLines(ui: ValuationJudgmentUi, excludeCents: Long? = null): List<String> = buildList {
+    ui.horizonPriceCents?.takeIf { it != excludeCents }?.let {
+        add("${ui.horizonPriceLabel} ${money(it)}")
+    }
+    ui.cashIdentityCents?.takeIf { it != ui.horizonPriceCents && it != excludeCents }?.let {
+        add("${ui.cashLabel} ${money(it)}")
+    }
+}
+
+/** Every series the judgment holds: our fan, the analyst range, the justified multiple. */
+internal fun judgmentReferenceLines(ui: ValuationJudgmentUi): List<String> = buildList {
+    ui.streetBaseCents?.let { base ->
+        add(
+            "Analyst range ${compactMoney(ui.streetLowCents ?: base)} / ${compactMoney(base)} / ${compactMoney(ui.streetHighCents ?: base)}",
+        )
+    }
+    ui.identityBaseCents?.let { base ->
+        var label = ui.identityModelLabel ?: "Identity"
+        add(
+            "$label ${compactMoney(ui.identityBearCents ?: base)} / ${money(base)} / ${compactMoney(ui.identityBullCents ?: base)}",
+        )
+    }
+    ui.femTargetCents?.let { cents ->
+        add("Justified multiple ${compactMoney(cents)}")
     }
 }

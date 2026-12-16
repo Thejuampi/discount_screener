@@ -860,9 +860,9 @@ class DetailScreenTest {
         )
         assertEquals(
             listOf(
-                "Honest $78.00",
-                "Non-honest $29.00",
-                "This number bends the stable cash margin from 15.60% to 5.80% so it matches Street.",
+                "Model base $78.00",
+                "Analyst-target scenario $29.00",
+                "Scenario changes the stable cash margin from 15.60% to 5.80%.",
             ),
             honestyPairLines(ui),
         )

@@ -271,20 +271,20 @@ class ValuationJudgmentPresentationTest {
     @Test
     fun honest_line_prints_the_honest_dollar() {
         var ui = presentValuationJudgment(nonHonestSnapshot())
-        assertEquals("Honest $78.00", ui.honestValueLine)
+        assertEquals("Model base $78.00", ui.honestValueLine)
     }
 
     @Test
     fun non_honest_line_prints_the_implied_dollar() {
         var ui = presentValuationJudgment(nonHonestSnapshot())
-        assertEquals("Non-honest $29.00", ui.nonHonestValueLine)
+        assertEquals("Analyst-target scenario $29.00", ui.nonHonestValueLine)
     }
 
     @Test
     fun non_honest_reason_names_the_bent_input() {
         var ui = presentValuationJudgment(nonHonestSnapshot())
         assertEquals(
-            "This number bends the stable cash margin from 15.60% to 5.80% so it matches Street.",
+            "Scenario changes the stable cash margin from 15.60% to 5.80%.",
             ui.nonHonestReason,
         )
     }
@@ -302,7 +302,9 @@ class ValuationJudgmentPresentationTest {
                 ),
             ),
         )
-        assertEquals("Honest and Street already sit together. No input was bent.", ui.nonHonestReason)
+        assertEquals("Model and analyst estimates are close. No adjustment applied.", ui.nonHonestReason)
+        assertEquals(null, ui.nonHonestValueLine)
+        assertEquals(emptyList<String>(), ui.nonHonestLines)
     }
 
     @Test
@@ -326,9 +328,9 @@ class ValuationJudgmentPresentationTest {
     }
 
     @Test
-    fun non_honest_line_says_the_input_is_not_honest() {
+    fun scenario_note_uses_structured_inputs_instead_of_the_legacy_note() {
         var ui = presentValuationJudgment(nonHonestSnapshot())
-        assertEquals(true, ui.nonHonestLines.single().contains("not honest"))
+        assertEquals("Stable cash margin: 15.60% → 5.80% (-980 bps, extreme).", ui.nonHonestLines.single())
     }
 
     @Test
@@ -378,6 +380,7 @@ class ValuationJudgmentPresentationTest {
                     impliedBps = 580,
                     impliedCents = 2_900L,
                     reachable = true,
+                    stretch = ImpliedStretch.Absurd,
                     note = "stable FCFF margin 1560 bps honest. Street needs 580 bps. This input is not honest.",
                 ),
             ),

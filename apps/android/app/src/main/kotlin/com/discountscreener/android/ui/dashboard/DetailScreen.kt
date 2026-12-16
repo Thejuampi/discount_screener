@@ -3726,41 +3726,6 @@ private fun judgmentChartReferences(
     }
 }
 
-internal fun honestyPairLines(ui: ValuationJudgmentUi): List<String> = listOfNotNull(
-    ui.honestValueLine,
-    ui.nonHonestValueLine,
-    ui.nonHonestReason,
-)
-
-internal fun modelReasonLines(ui: ValuationJudgmentUi): List<String> =
-    ui.reasonLines.filterNot { line ->
-        line == "Primary is the analyst range." || line == "Primary is the identity model."
-    }
-
-/** Our own model. It shows small, under the anchor, and the score never reads it. */
-internal fun ownModelLines(ui: ValuationJudgmentUi): List<String> = buildList {
-    ui.horizonPriceCents?.let { add("${ui.horizonPriceLabel} ${money(it)}") }
-    ui.cashIdentityCents?.takeIf { it != ui.horizonPriceCents }?.let { add("${ui.cashLabel} ${money(it)}") }
-}
-
-/** Every series the judgment holds: our fan, the analyst range, the justified multiple. */
-internal fun judgmentReferenceLines(ui: ValuationJudgmentUi): List<String> = buildList {
-    ui.identityBaseCents?.let { base ->
-        var label = ui.identityModelLabel ?: "Identity"
-        add(
-            "$label ${compactMoney(ui.identityBearCents ?: base)} / ${compactMoney(base)} / ${compactMoney(ui.identityBullCents ?: base)}",
-        )
-    }
-    ui.streetBaseCents?.let { base ->
-        add(
-            "Analyst range ${compactMoney(ui.streetLowCents ?: base)} / ${compactMoney(base)} / ${compactMoney(ui.streetHighCents ?: base)}",
-        )
-    }
-    ui.femTargetCents?.let { cents ->
-        add("Justified multiple ${compactMoney(cents)}")
-    }
-}
-
 /**
  * The headline names the anchor the judgment names. Our own model stays out of it: the model is
  * experimental, so it reads as a reference line further down the card.

@@ -70,6 +70,8 @@ The clients rank public companies from quotes, analyst targets, candles, local p
 - Aggressive opportunity scoring selected by default with legacy scoring available.
 - Tracked, opportunity, watchlist, system, and detail surfaces.
 - Symbol detail with EMA/price/MACD charts, valuation, consensus, evidence, alerts, chart range selection, and replay controls.
+- The Android valuation card shows the analyst range first. The model remains a reference and does not affect the score.
+  It omits unused scenarios when the model and analyst estimates are close. Other scenarios show hypothetical adjustments.
 - Volume profile in replay detail.
 - Restore-to-live movement badges and analyst-target revision cues.
 - Cause and trust state labels for price movement, analyst target changes, relative re-ranking, combined movement, no baseline, no meaningful change, missing analyst target, and freshness.

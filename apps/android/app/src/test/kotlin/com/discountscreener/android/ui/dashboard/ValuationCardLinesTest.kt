@@ -16,6 +16,7 @@ import com.discountscreener.core.model.StreetImpliedView
 import com.discountscreener.core.model.SymbolDetail
 import com.discountscreener.core.model.ValuationHonesty
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Test
 
 /**
@@ -74,11 +75,11 @@ class ValuationCardLinesTest {
 
         assertEquals(
             listOf(
-                STABLE_MARGIN_NOTE,
-                NEAR_TERM_GROWTH_NOTE,
-                DISCOUNT_RATE_NOTE,
-                "FCFF DCF $193 / $426 / $955",
                 "Analyst range $47.0 / $60.0 / $71.5",
+                "FCFF DCF $193 / $426.33 / $955",
+                "Stable cash margin: 26.48% → 4.66% (-2182 bps).",
+                "Near-term growth: 12.07% → -4.09% (-1616 bps).",
+                "Discount rate: 6.75% → 16.65% (+990 bps).",
             ),
             lines
                 .filter {
@@ -86,6 +87,79 @@ class ValuationCardLinesTest {
                 }
                 .map { it.text },
         )
+    }
+
+    @Test
+    fun tmus_aligned_card_does_not_show_unused_adjustments_or_repeat_the_model_value() {
+        val base = judgment(KNOBS)
+        val aligned = base.copy(
+            status = ValuationJudgmentStatus.Street,
+            relation = AnchorRelation.SingleSource,
+            primaryCents = 22_000L,
+            reasonCodes = listOf(ValuationJudgmentReason.StreetPrimary),
+            identityBearCents = 10_300L,
+            identityBaseCents = 21_796L,
+            identityBullCents = 28_200L,
+            streetLowCents = 16_900L,
+            streetBaseCents = 22_000L,
+            streetHighCents = 29_600L,
+            lastPriceCents = 17_362L,
+            horizonPriceCents = 21_796L,
+            cashIdentityCents = 21_796L,
+            streetImplied = requireNotNull(base.streetImplied).copy(
+                streetBaseCents = 22_000L,
+                honestBaseCents = 21_796L,
+                impliedBaseCents = 21_796L,
+                winningHonestBps = 810,
+                winningImpliedBps = 810,
+                winningDeltaBps = 0,
+                winningStretch = ImpliedStretch.Modest,
+                aligned = true,
+                knobs = listOf(
+                    KNOBS[0].copy(honestBps = 1500, impliedBps = 1696),
+                    KNOBS[1].copy(honestBps = 362, impliedBps = 376),
+                    KNOBS[2].copy(honestBps = 810, impliedBps = 807),
+                ),
+            ),
+        )
+
+        val lines = card(aligned)
+        assertEquals(
+            listOf(
+                "Price now $173.62",
+                "Analyst range $169 / $220 / $296",
+                "FCFF DCF $103 / $217.96 / $282",
+                "Model and analyst estimates are close. No adjustment applied.",
+                "Reference only. Not in the score.",
+            ),
+            lines.filter { it.role != ValuationLineRole.Title && it.role != ValuationLineRole.Gap }
+                .map { it.text },
+        )
+        assertFalse(lines.any { it.role in setOf(ValuationLineRole.BentAnchor, ValuationLineRole.KnobNote) })
+    }
+
+    @Test
+    fun unreachable_adjustment_does_not_publish_its_search_bound_as_a_scenario() {
+        val base = judgment(KNOBS.takeLast(1))
+        val projected = base.copy(
+            streetImplied = requireNotNull(base.streetImplied).copy(
+                winningStretch = ImpliedStretch.Unreachable,
+                knobs = listOf(KNOBS.last().copy(reachable = false, stretch = ImpliedStretch.Unreachable)),
+            ),
+        )
+
+        val lines = card(projected)
+        assertEquals(
+            "Discount rate: 6.75%; analyst target out of reach for this input.",
+            lines.single { it.role == ValuationLineRole.KnobNote }.text,
+        )
+        assertFalse(lines.any { it.role == ValuationLineRole.BentAnchor })
+    }
+
+    @Test
+    fun a_distinct_model_forecast_still_prints() {
+        val base = judgment(emptyList()).copy(horizonPriceCents = 42_634L, cashIdentityCents = 42_633L)
+        assertEquals(listOf("Our price $426.34"), card(base).filter { it.role == ValuationLineRole.OwnModel }.map { it.text })
     }
 
     private fun cards(): Map<String, List<ValuationCardLine>> = mapOf(
