@@ -82,6 +82,18 @@ VANTAGE_HISTORY_BACKUP_DIR=/cursor/stores/store-676cd913-00cd-4acb-a69b-30555d15
 (equivalently `--history-backup-dir /cursor/stores/store-676cd913-00cd-4acb-a69b-30555d151409/score-history-backups`).
 The store path is configuration, not a code default.
 
+## Cold quote feed status
+
+- `vantage-headless status` reports `symbols_total` (feed universe) and `symbols_loaded` (visible rows, including price-only rows).
+- `snapshot_rows` counts the rows in the ranking input. The `source` field distinguishes live and persisted inputs.
+- `ranked_rows` counts only rows that qualify for the default Android V3 ranking. It does not measure universe coverage.
+- `initial_quote_pass` is null before the first enrichment pass finishes, or when the feed is off.
+  Its outcome is `complete`, `stalled`, or `retry_limit`. The two incomplete outcomes include an enrichment `pending` count.
+- The daemon ends cold retries after two retry rounds with no progress if at most 5% of symbols remain.
+  Rounds with provider cooldown do not count. The original retry limit still applies.
+  The regular feed remains active and retries all symbols in the next scheduled refresh.
+  The outcome describes the cold pass only. It does not change when the regular feed recovers more symbols.
+
 ## Commands
 - `vantage-headless history TICKER [--days N] [--changes] [--profile P] [--tz IANA] [--json]` — dates shown in
   `--tz` (default America/New_York) with the zone label; the API stays UTC. `days` is 1..=36500.

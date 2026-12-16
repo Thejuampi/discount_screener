@@ -1166,18 +1166,22 @@ pub struct EngineConfig {
     pub no_feed: bool,
 }
 
+pub use crate::state::InitialQuotePass;
+
 #[derive(Serialize)]
 pub struct EngineStatus {
     pub year_charts_loaded: usize,
     pub profile: String,
     pub market_context: bool,
     pub feed_running: bool,
+    /// Symbols made visible by the feed; may include price-only rows.
     pub symbols_loaded: usize,
     pub symbols_total: usize,
+    pub initial_quote_pass: Option<InitialQuotePass>,
     pub last_error: Option<String>,
     /// Rows in the official Android V3 ranking (qualified symbols only).
     pub ranked_rows: usize,
-    /// Rows in the snapshot the ranking was computed from (loaded symbols).
+    /// Rows in the snapshot the ranking used, which can also be persisted.
     pub snapshot_rows: usize,
     /// Scoring panics caught since start (one per evaluation that panicked;
     /// recorded as failed `score_error`). Not a unique-symbol count.
@@ -1313,7 +1317,8 @@ impl HeadlessEngine {
     pub fn start(cfg: EngineConfig) -> Result<Arc<Self>, String> {
         std::fs::create_dir_all(&cfg.data_dir)
             .map_err(|e| format!("create {}: {e}", cfg.data_dir.display()))?;
-        let state = AppState::new_with_forced_profile(cfg.data_dir.join("history.sqlite"), None)?;
+        let mut state = AppState::new_with_forced_profile(cfg.data_dir.join("history.sqlite"), None)?;
+        state.stop_stalled_cold_quote_retries = true;
         state
             .apply_regime_scoring
             .store(cfg.market_context, Ordering::Relaxed);
@@ -1322,7 +1327,14 @@ impl HeadlessEngine {
             .filter(|s| canonical_profile(&s.profile) == canonical_profile(&cfg.profile))
             .map(Arc::new);
         if cfg.no_feed {
-            *state.active_profile.lock().unwrap() = canonical_profile(&cfg.profile);
+            let requested = canonical_profile(&cfg.profile);
+            let resolved = if cfg.android_universe {
+                crate::commands::resolve_android_membership(&requested, &state.db)?
+            } else {
+                crate::profiles::resolve_profile_membership(&requested, &state.db)?
+            };
+            *state.active_profile.lock().unwrap() = resolved.name;
+            *state.active_symbols.lock().unwrap() = Arc::new(resolved.symbols);
         } else if cfg.android_universe {
             crate::commands::apply_universe_profile_android(&cfg.profile, &state)?;
         } else {
@@ -1544,6 +1556,7 @@ impl HeadlessEngine {
             market_context: self.cfg.market_context,
             feed_running: fs.running,
             symbols_loaded: fs.symbols_loaded,
+            initial_quote_pass: fs.initial_quote_pass,
             symbols_total: self.state.active_symbols.lock().unwrap().len(),
             last_error: fs.last_error,
             ranked_rows: self.status_ranked_rows(&snap),
@@ -2927,6 +2940,28 @@ mod full_universe_parity_tests {
             no_feed: true,
         })
         .unwrap();
+        let offline = serde_json::to_value(eng.status()).unwrap();
+        assert!(offline["initial_quote_pass"].is_null());
+        assert_eq!(
+            offline["symbols_total"],
+            super::android_universe("sp500").unwrap().len()
+        );
+        {
+            let mut status = eng.state.feed_status.lock().unwrap();
+            status.running = true;
+            status.symbols_loaded = 499;
+            status.initial_quote_pass = Some(super::InitialQuotePass::Stalled { pending: 1 });
+        }
+        let status = serde_json::to_value(eng.status()).unwrap();
+        assert_eq!(status["feed_running"], true);
+        assert_eq!(status["symbols_loaded"], 499);
+        assert_eq!(status["ranked_rows"], 0);
+        assert_eq!(
+            status["initial_quote_pass"],
+            serde_json::json!({"outcome": "stalled", "pending": 1})
+        );
+        *eng.state.feed_status.lock().unwrap() = Default::default();
+
         // Seed via the real year-publish path (bumps rank_input).
         eng.state.feed_generation.store(1, Ordering::Relaxed);
         eng.state

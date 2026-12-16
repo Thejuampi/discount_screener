@@ -20,6 +20,7 @@ pub mod evidence_sotp;
 #[cfg(test)]
 mod evidence_sotp_contract;
 mod feed_log;
+mod feed_retry;
 mod fetcher;
 mod fibonacci;
 pub mod forward_earnings_multiple;

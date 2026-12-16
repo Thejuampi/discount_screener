@@ -16,10 +16,20 @@ use crate::profiles::{compose_universe, resolve_profile_membership};
 use crate::regime::{CnnFngCache, RegimeCache};
 use crate::ticker_search::YahooSearchQuote;
 
+/// Result of the cold pass, not a live coverage count. Regular refreshes continue.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum InitialQuotePass {
+    Complete,
+    Stalled { pending: usize },
+    RetryLimit { pending: usize },
+}
+
 #[derive(Clone)]
 pub struct FeedStatus {
     pub running: bool,
     pub symbols_loaded: usize,
+    pub initial_quote_pass: Option<InitialQuotePass>,
     pub last_error: Option<String>,
     pub profile_name: String,
     /// Informational: QA sample used snapshots older than reporting threshold.
@@ -31,6 +41,7 @@ impl Default for FeedStatus {
         Self {
             running: false,
             symbols_loaded: 0,
+            initial_quote_pass: None,
             last_error: None,
             profile_name: "sp500".into(),
             stale_snapshots: false,
@@ -124,6 +135,8 @@ pub struct AppState {
     pub profile_locked: AtomicBool,
     /// Bumped on each universe switch so stale feed workers exit.
     pub feed_generation: Arc<AtomicU64>,
+    /// Use the bounded small-tail policy for the headless daemon only.
+    pub stop_stalled_cold_quote_retries: bool,
     /// Generation whose one-shot initial retry pass reached a terminal state.
     /// `u64::MAX` means no current generation has completed yet.
     pub initial_pass_completed_generation: Arc<AtomicU64>,
@@ -215,6 +228,7 @@ impl AppState {
             profile_apply_gate: Arc::new(Mutex::new(())),
             profile_locked: AtomicBool::new(locked),
             feed_generation: Arc::new(AtomicU64::new(0)),
+            stop_stalled_cold_quote_retries: false,
             initial_pass_completed_generation: Arc::new(AtomicU64::new(u64::MAX)),
             rank_input_generation: Arc::new(AtomicU64::new(0)),
             edgar_cik_map: Arc::new(Mutex::new(None)),
